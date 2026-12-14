@@ -17,6 +17,7 @@
 //! [`PyramidKeypoint`]) so adding fields later is non-breaking.
 use crate::parallel::prelude::*;
 use kornia_image::Image;
+use std::ops::Range;
 
 use super::fast::fast_detect_rows_u8_serial;
 
@@ -145,15 +146,9 @@ pub fn fast_detect_rect_u8(
     arc_length: usize,
     border: usize,
 ) -> Vec<FastCorner> {
-    let margin = border.max(3);
-    let w = image.width();
-    let h = image.height();
-
-    let x0 = rect.x.max(margin);
-    let y0 = rect.y.max(margin);
-    let x1 = rect.x_end().min(w.saturating_sub(margin));
-    let y1 = rect.y_end().min(h.saturating_sub(margin));
-    if x1 <= x0 || y1 <= y0 {
+    let xs = fast_span(rect.x, rect.x_end(), image.width(), border);
+    let ys = fast_span(rect.y, rect.y_end(), image.height(), border);
+    if xs.is_empty() || ys.is_empty() {
         return Vec::new();
     }
 
@@ -162,11 +157,11 @@ pub fn fast_detect_rect_u8(
     // filtering is ~1 compare per emitted candidate — cheaper than duplicating
     // the ~600-line row kernel for a column bound.
     let t_norm = (threshold / 255.0).clamp(0.0, 1.0);
-    let raw = fast_detect_rows_u8_serial(image, t_norm, arc_length, border, y0..y1);
+    let raw = fast_detect_rows_u8_serial(image, t_norm, arc_length, border, ys);
 
     let mut out = Vec::with_capacity(raw.len());
     for ([y, x], r) in raw {
-        if x >= x0 && x < x1 {
+        if xs.contains(&x) {
             out.push(FastCorner {
                 xy: [x as f32, y as f32],
                 response: r,
@@ -182,6 +177,14 @@ fn grid_dims(image_w: usize, image_h: usize, cell_size: usize) -> (usize, usize)
     let nx = image_w.div_ceil(cell_size);
     let ny = image_h.div_ceil(cell_size);
     (nx, ny)
+}
+
+/// The part of `start..end` that FAST tests on an axis of `len` pixels: at
+/// least `max(border, 3)` px (the ring radius) from both edges.
+#[inline]
+fn fast_span(start: usize, end: usize, len: usize, border: usize) -> Range<usize> {
+    let margin = border.max(3);
+    start.max(margin)..end.min(len.saturating_sub(margin))
 }
 
 /// Adaptive-threshold cell-based FAST detector.
