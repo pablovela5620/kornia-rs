@@ -212,20 +212,22 @@ fn into_matches_a_per_cell_reference_with_roi_inset_and_mask() -> TestResult {
 }
 
 #[test]
-fn isolated_peaks_survive_inside_their_inset_cells() -> TestResult {
+fn isolated_peaks_count_only_inside_their_inset_cells() -> TestResult {
     let size = ImageSize {
-        width: 128,
+        width: 192,
         height: 128,
     };
     let mut pixels = vec![0u8; size.width * size.height];
-    for (x, y) in [(30, 30), (80, 30), (30, 80), (80, 80)] {
+    // Cells 2 and 5 start at x = 114 and test x from 117 on: the peak at
+    // x = 115 is in the inset band, the one at x = 117 on the first column.
+    for (x, y) in [(30, 30), (80, 30), (115, 30), (30, 80), (80, 80), (117, 80)] {
         pixels[y * size.width + x] = 255;
     }
     let image = Image::new(size, pixels)?;
     let roi = Rect {
         x: 14,
         y: 14,
-        w: 100,
+        w: 150,
         h: 100,
     };
     let grid = CellGridOptions { roi, cell_inset: 3 };
@@ -246,8 +248,9 @@ fn isolated_peaks_survive_inside_their_inset_cells() -> TestResult {
         [
             (0, [30.0, 30.0]),
             (1, [80.0, 30.0]),
-            (2, [30.0, 80.0]),
-            (3, [80.0, 80.0])
+            (3, [30.0, 80.0]),
+            (4, [80.0, 80.0]),
+            (5, [117.0, 80.0])
         ]
     );
     Ok(())
