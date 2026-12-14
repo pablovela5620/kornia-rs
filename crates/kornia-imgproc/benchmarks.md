@@ -884,7 +884,7 @@ at all.
 
 ## ORB describe at given keypoints, u8 (`orb_describe_u8`) - 2026-12-14
 
-Time in ms on `tests/data/mh01_frame1.png` (752x480), one thread pinned with `taskset -c 0,1`, minimum over 3 rounds of the median. Commands: `cargo bench -p kornia-imgproc --bench bench_features -- orb_describe_u8` and `python crates/kornia-imgproc/examples/bench_opencv_orb_describe.py` (OpenCV 5.1.0, Python 3.12.16). OpenCV reads the angles from the keypoints; the kornia arms compute them. CPUs: NVIDIA DGX Spark (GB10, pinned to Cortex-A725 cores, aarch64) and x86_64 desktop, Intel Core i5-8400 (AVX2).
+Time in ms on `tests/data/mh01_frame1.png` (752x480), one thread, minimum over 3 rounds of the median. Commands: `RAYON_NUM_THREADS=1 taskset -c 0,1 cargo bench -p kornia-imgproc --bench bench_features -- orb_describe_u8` and `taskset -c 0,1 python crates/kornia-imgproc/examples/bench_opencv_orb_describe.py` (OpenCV 5.1.0, Python 3.12.16). OpenCV reads the angles from the keypoints; the kornia arms compute them. CPUs: NVIDIA DGX Spark (GB10, pinned to Cortex-A725 cores, aarch64) and x86_64 desktop, Intel Core i5-8400 (AVX2).
 
 | Arm | GB10 500 kp | GB10 1000 kp | GB10 2000 kp | i5-8400 500 kp | i5-8400 1000 kp | i5-8400 2000 kp |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

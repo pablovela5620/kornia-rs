@@ -1,13 +1,7 @@
 #!/usr/bin/env python3
-"""OpenCV `ORB.compute` at given keypoints: the reference arm of the
-`orb_describe_u8` group in `benches/bench_features.rs`.
-
-Same frame (`tests/data/mh01_frame1.png`), same keypoints (`spread_keypoints`
-in the Rust bench) and one thread, as the kornia arms. OpenCV takes the angle
-from each keypoint; kornia's `describe_u8_into` computes it, so the kornia
-arm does more work per keypoint.
-
-Usage (from the repo root): python3 crates/kornia-imgproc/examples/bench_opencv_orb_describe.py
+"""OpenCV `ORB.compute` at given keypoints: the reference arm of the `orb_describe_u8`
+bench in `benches/bench_features.rs`, with the same frame, keypoints and one thread.
+OpenCV takes the angle from each keypoint; kornia's `describe_u8_into` computes it.
 """
 import sys
 import time

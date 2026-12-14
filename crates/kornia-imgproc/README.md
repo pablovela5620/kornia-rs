@@ -135,6 +135,10 @@ distribution, 7x7 sigma-2 blur before rBRIEF). `detect_and_extract_u8` spreads
 the pyramid levels over rayon; `detect_and_extract_u8_into` gives the same bits
 on the calling thread with a caller-owned `OrbScratch` and output, and makes no
 heap allocation once both are reused across same-sized frames.
+`describe_u8_into` computes the angle and descriptor at keypoints the caller
+gives (for example tracked points) on one u8 level; `prepare_describe_u8` blurs
+the level once and returns a `PreparedOrbU8` that describes any number of
+keypoint batches, also from several threads at once.
 
 `features::OrbCvDetector` is OpenCV's ORB (`cv::ORB::create` with its
 defaults): the same keypoints, angles and descriptors bit for bit

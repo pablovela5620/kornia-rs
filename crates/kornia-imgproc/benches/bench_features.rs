@@ -234,8 +234,7 @@ fn bench_orb_detect_extract_u8(c: &mut Criterion) {
     group.finish();
 }
 
-/// `count` keypoints spread over a `width` x `height` frame, at least 32 px
-/// inside so that every arm keeps all of them. The reference runner
+/// `count` keypoints at least 32 px inside, so every arm keeps all of them;
 /// `examples/bench_opencv_orb_describe.py` places the same points.
 fn spread_keypoints(width: usize, height: usize, count: usize) -> Vec<[f32; 2]> {
     (0..count)
@@ -248,9 +247,8 @@ fn spread_keypoints(width: usize, height: usize, count: usize) -> Vec<[f32; 2]> 
         .collect()
 }
 
-/// Describing given keypoints at full resolution: the u8 path with a reused
-/// scratch, the same with the blur hoisted out (one blur, many batches), and
-/// the f32 `extract` path, which takes the angles instead of computing them.
+/// Given keypoints at full resolution: u8 with a reused scratch, u8 with the
+/// blur hoisted out, and f32 `extract`, which takes the angles as input.
 fn bench_orb_describe_u8(c: &mut Criterion) {
     let frame = load_mh01_gray_u8("mh01_frame1.png");
     let frame_f32 = load_mh01_gray_f32("mh01_frame1.png");
@@ -473,8 +471,7 @@ criterion_group!(
     config = Criterion::default().warm_up_time(std::time::Duration::new(10, 0));
     targets = bench_harris_response, bench_dog_response, bench_fast_corner_detect,
               bench_orb_detect_extract, bench_orb_detect_extract_u8, bench_descriptor_matching,
-              bench_sift,
-              bench_orb_describe_u8
+              bench_sift, bench_orb_describe_u8
 );
 criterion_main!(benches);
 
