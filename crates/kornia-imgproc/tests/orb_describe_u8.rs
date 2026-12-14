@@ -232,6 +232,16 @@ fn describe_u8_masks_borders_and_reuses_scratch() -> TestResult {
     assert_eq!(mask, [false]);
     assert!(out.is_empty());
 
+    // Empty images: nothing to blur and no keypoint kept, also when the
+    // blur is prepared without keypoints.
+    for (w, h) in [(0, 0), (0, 32), (32, 0)] {
+        let empty = make_textured_u8(w, h)?;
+        orb.prepare_describe_u8(&empty, &mut scratch)?
+            .describe_into(&[[0.0, 0.0]], &mut out, &mut mask);
+        assert_eq!(mask, [false]);
+        assert!(out.is_empty());
+    }
+
     // The larger image again, after the scratch held smaller levels.
     let (mut again, mut again_mask) = (OrbFeatures::default(), Vec::new());
     orb.describe_u8_into(&img, &keypoints, &mut scratch, &mut again, &mut again_mask)?;

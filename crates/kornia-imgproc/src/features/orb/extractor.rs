@@ -1584,6 +1584,9 @@ fn fill_describe_mask(
 fn blur_7x7_u8_into(image: &Image<u8, 1>, ws: &mut OctaveScratch) -> Result<(), ImageError> {
     let (width, height) = (image.width(), image.height());
     let n = width * height;
+    if n == 0 {
+        return Ok(());
+    }
     if ws.blurred.len() < n {
         ws.blurred.resize(n, 0);
     }
