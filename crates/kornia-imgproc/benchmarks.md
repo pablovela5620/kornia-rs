@@ -893,4 +893,15 @@ at all.
 
 The Ryzen 9 9950X3D is a shared machine (1-minute load average 13 to 40 during the runs), so its `main` medians spread by 24 %; the GB10 medians spread by 0.2 %. At the default rayon thread count (`FastCells/allocating_default_threads`, `fast_detect_cells_u8` on the global rayon pool: `cargo bench -p kornia-imgproc --bench bench_features -- 'FastCells/allocating_default_threads$'`, no `taskset`, nice 19, minimum of 3 criterion medians; measured with the code of that arm before it was committed), `fast_detect_cells_u8` takes 587 µs against 801 µs before on GB10 (20 threads), and 263 µs against 530 µs on the Ryzen 9 9950X3D (32 threads; medians spread by up to 3.5x). It now splits the frame into its 10 cell rows in place of 160 cells, so it keeps at most 10 threads busy on this frame.
 
-This section has no OpenCV `cv::FAST` reference arm yet. That arm runs one thread with no per-row buffers, so it lands with a kornia arm that does the same: one on `fast_detect_cells_u8_into`, the caller-buffer form of this detector.
+`fast_detect_cells_u8` now calls `fast_detect_cells_u8_into` on each cell row and sorts the row by cell. On GB10 (one thread, 3 rounds in one session) `allocating` takes 2.57 ms against 2.55 ms with the private cell-row function measured above (+1 %): the ROI and inset bounds and a new scratch per cell row.
+
+### All arms and the OpenCV reference
+
+`cargo bench -p kornia-imgproc --bench bench_features --features opencv_bench -- FastCells` (OpenCV 4.13.0 from conda-forge, `opencv` crate 0.102.0), one thread, `taskset -c 0,1`, minimum of 3 criterion medians, all arms of a machine in one session. `into` gives the same keypoints as `allocating`; `into_half_occupied` masks every other cell; `into_roi_inset3_half_occupied` runs a centred 600x400 ROI (12x8 cells) with a 3 px inset and every other cell masked. The OpenCV arm runs `cv::FAST` (FAST-9, no non-max suppression) on each cell of `into`, its view 3 px wider on each side, so it tests the same pixels with the same thresholds and keeps 1 corner per cell. Checked once on both CPUs: in each of the 160 cells, at each of the 4 thresholds, OpenCV finds the same corner positions as `fast_detect_rect_u8`, so each cell stops at the same threshold as in `into`. OpenCV scores a corner by the largest threshold at which it passes, so it keeps the same corner as `into` in only 22 of the 160 cells. These rows come from an earlier revision of this code; on GB10 the four kornia arms ran again at the final code and stayed within 0.5 %.
+
+| CPU | `allocating` | `into` | `into_half_occupied` | `into_roi_inset3_half_occupied` | OpenCV `FAST` per cell |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| NVIDIA GB10, Cortex-A725 (aarch64) | 2.57 ms | 2.42 ms | 1.75 ms | 1.84 ms | 1.12 ms |
+| AMD Ryzen 7 1700 (x86_64) | 2.67 ms | 2.63 ms | 1.88 ms | 1.92 ms | 1.76 ms |
+
+`into` takes 2.2x the time of the OpenCV arm on GB10 and 1.5x on the Ryzen 7 1700: each lower threshold runs FAST over the full image width of the cell row again, while OpenCV runs it again only on the cells that have no corner yet. A pass bounded to the columns of the open cells needs a change to the row kernel in `features/fast.rs`, which this change leaves as it is while kornia-rs #1249 changes that file.
