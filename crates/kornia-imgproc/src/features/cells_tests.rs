@@ -1,8 +1,9 @@
-//! Tests for `fast_detect_cells_u8_into`.
+//! Tests for `fast_detect_cells_u8_into` and its per-cell 3x3 suppression.
 
+use super::cells::suppress_non_maxima_cell;
 use super::{
     fast_detect_cells_u8, fast_detect_cells_u8_into, fast_detect_rect_u8, CellDetectConfig,
-    CellDetectError, CellDetectScratch, CellGridOptions, CellKeypoint, Rect,
+    CellDetectError, CellDetectScratch, CellGridOptions, CellKeypoint, FastCorner, Rect,
 };
 use crate::test_fixtures::frame;
 use kornia_image::{Image, ImageSize};
@@ -39,8 +40,24 @@ fn config(cell_size: usize, cascade: &[f32], target_per_cell: usize) -> CellDete
     }
 }
 
+/// Strict 3x3 maxima of one cell's corners, by brute force.
+fn strict_maxima(corners: &[FastCorner]) -> Vec<FastCorner> {
+    corners
+        .iter()
+        .filter(|c| {
+            corners.iter().all(|d| {
+                let near = (d.xy[0] - c.xy[0]).abs() <= 1.0 && (d.xy[1] - c.xy[1]).abs() <= 1.0;
+                d.xy == c.xy || !near || d.response < c.response
+            })
+        })
+        .copied()
+        .collect()
+}
+
 /// One cell at a time through `fast_detect_rect_u8`: the per-cell threshold
-/// cascade, inset and mask written out directly.
+/// cascade, inset, mask and suppression written out directly. With
+/// suppression it needs an image narrower than 800 px, where the row kernel
+/// keeps every corner.
 fn reference_cells(
     image: &Image<u8, 1>,
     cfg: &CellDetectConfig,
@@ -70,6 +87,9 @@ fn reference_cells(
         let mut corners = Vec::new();
         for &threshold in &cfg.threshold_cascade {
             corners = fast_detect_rect_u8(image, inner, threshold, cfg.arc_length, cfg.border);
+            if grid.suppress_non_maxima {
+                corners = strict_maxima(&corners);
+            }
             if corners.len() >= cfg.target_per_cell {
                 break;
             }
@@ -126,7 +146,7 @@ fn into_matches_the_allocating_detector_over_the_full_image() -> TestResult {
 }
 
 #[test]
-fn into_matches_a_per_cell_reference_with_roi_inset_and_mask() -> TestResult {
+fn into_matches_a_per_cell_reference_with_roi_inset_mask_and_suppression() -> TestResult {
     let image = frame("mh01_frame1.png");
     let inside = rect(13, 7, 700, 450);
     // Clipped to 152 x 180 px: the last cell column is 8 px wide.
@@ -159,22 +179,34 @@ fn into_matches_a_per_cell_reference_with_roi_inset_and_mask() -> TestResult {
             border,
             ..config(48, &[40.0, 20.0, 10.0, 5.0], target)
         };
-        let grid = CellGridOptions::new(roi).with_cell_inset(inset);
         let w = roi.w.min(image.width() - roi.x);
         let h = roi.h.min(image.height() - roi.y);
         let cells = w.div_ceil(48) * h.div_ceil(48);
         let mask: Vec<bool> = (0..cells).map(|i| (i / 3) % 2 == 0).collect();
-        for occupancy in [None, Some(&mask[..])] {
-            let expected = reference_cells(image, &cfg, grid, occupancy);
-            fast_detect_cells_u8_into(image, &cfg, grid, occupancy, &mut scratch, &mut out)?;
-            out.sort_by_key(|k| k.cell_id);
-            assert!(!expected.is_empty());
-            assert_eq!(
-                out,
-                expected,
-                "width {}, roi {roi:?}, border {border}, inset {inset}, target {target}",
-                image.width()
-            );
+        // The reference cannot suppress on the widened frame;
+        // `suppression_on_a_wide_image_matches_the_same_pixels_in_a_narrow_one`
+        // covers suppression there.
+        let modes: &[bool] = if image.width() < 800 {
+            &[false, true]
+        } else {
+            &[false]
+        };
+        for &nms in modes {
+            let grid = CellGridOptions::new(roi)
+                .with_cell_inset(inset)
+                .with_suppress_non_maxima(nms);
+            for occupancy in [None, Some(&mask[..])] {
+                let expected = reference_cells(image, &cfg, grid, occupancy);
+                fast_detect_cells_u8_into(image, &cfg, grid, occupancy, &mut scratch, &mut out)?;
+                out.sort_by_key(|k| k.cell_id);
+                assert!(!expected.is_empty());
+                assert_eq!(
+                    out,
+                    expected,
+                    "width {}, roi {roi:?}, border {border}, inset {inset}, nms {nms}, target {target}",
+                    image.width()
+                );
+            }
         }
     }
     Ok(())
@@ -230,6 +262,28 @@ fn allocating_detector_matches_the_reference_with_a_last_cell_row_in_the_border(
 }
 
 #[test]
+fn suppression_on_a_wide_image_matches_the_same_pixels_in_a_narrow_one() -> TestResult {
+    let narrow = frame("mh01_frame1.png");
+    let wide = widened(&narrow)?;
+    // The region is the same pixels in both images, away from the right edge.
+    let roi = rect(0, 0, 700, 480);
+    let mut scratch = CellDetectScratch::default();
+    let mut from_wide = Vec::new();
+    let mut from_narrow = Vec::new();
+    for (inset, target) in [(0, usize::MAX), (3, usize::MAX), (3, 1)] {
+        let cfg = config(48, &[40.0, 20.0, 10.0, 5.0], target);
+        let grid = CellGridOptions::new(roi)
+            .with_cell_inset(inset)
+            .with_suppress_non_maxima(true);
+        fast_detect_cells_u8_into(&wide, &cfg, grid, None, &mut scratch, &mut from_wide)?;
+        fast_detect_cells_u8_into(&narrow, &cfg, grid, None, &mut scratch, &mut from_narrow)?;
+        assert!(!from_narrow.is_empty());
+        assert_eq!(from_wide, from_narrow, "inset {inset}, target {target}");
+    }
+    Ok(())
+}
+
+#[test]
 fn isolated_peaks_count_only_inside_their_inset_cells() -> TestResult {
     let size: ImageSize = [192, 128].into();
     let mut pixels = vec![0u8; size.width * size.height];
@@ -239,7 +293,9 @@ fn isolated_peaks_count_only_inside_their_inset_cells() -> TestResult {
         pixels[y * size.width + x] = 255;
     }
     let image = Image::new(size, pixels)?;
-    let grid = CellGridOptions::new(rect(14, 14, 150, 100)).with_cell_inset(3);
+    let grid = CellGridOptions::new(rect(14, 14, 150, 100))
+        .with_cell_inset(3)
+        .with_suppress_non_maxima(true);
     let cfg = config(50, &[40.0, 20.0, 10.0, 5.0], 1);
     let mut scratch = CellDetectScratch::default();
     let mut out = Vec::new();
@@ -360,12 +416,64 @@ fn invalid_arguments_are_errors_and_clear_the_output() {
 }
 
 #[test]
-fn grid_options_start_with_no_inset_and_take_one() {
+fn grid_options_start_with_no_inset_or_suppression_and_take_them() {
     let roi = rect(13, 7, 700, 450);
     let grid = CellGridOptions::new(roi);
-    assert_eq!(grid, CellGridOptions { roi, cell_inset: 0 });
+    let options = |cell_inset, suppress_non_maxima| CellGridOptions {
+        roi,
+        cell_inset,
+        suppress_non_maxima,
+    };
+    assert_eq!(grid, options(0, false));
+    assert_eq!(grid.with_cell_inset(3), options(3, false));
     assert_eq!(
-        grid.with_cell_inset(3),
-        CellGridOptions { roi, cell_inset: 3 }
+        grid.with_cell_inset(3).with_suppress_non_maxima(true),
+        options(3, true)
     );
+    assert_eq!(
+        grid.with_suppress_non_maxima(true)
+            .with_suppress_non_maxima(false),
+        grid
+    );
+}
+
+/// A corner at `(x, y)` as the row kernel emits it.
+fn corner(x: usize, y: usize, response: f32) -> ([usize; 2], f32) {
+    ([y, x], response)
+}
+
+#[test]
+fn suppression_keeps_strict_maxima_and_clamps_the_neighbourhood_at_the_cell_edge() {
+    let xs = 8..40;
+    let ys = 8..32;
+    let mut scores = Vec::new();
+    let mut keep = Vec::new();
+    let mut run = [
+        corner(10, 10, 0.5),
+        corner(11, 11, 0.3), // diagonal neighbour of a stronger corner
+        corner(20, 20, 0.4), // equal pair: neither is a strict maximum
+        corner(21, 20, 0.4),
+        corner(8, 15, 0.1),  // on the cell's left edge
+        corner(39, 31, 0.2), // bottom-right pixel of the cell
+        corner(30, 12, 0.2), // two pixels from the next corner
+        corner(32, 12, 0.9),
+    ];
+    let n = suppress_non_maxima_cell(&mut run, xs.clone(), ys.clone(), &mut scores, &mut keep);
+    assert_eq!(
+        run[..n],
+        [
+            corner(10, 10, 0.5),
+            corner(8, 15, 0.1),
+            corner(39, 31, 0.2),
+            corner(30, 12, 0.2),
+            corner(32, 12, 0.9),
+        ]
+    );
+
+    // The scratch carries no scores from the previous call: a weak corner
+    // where a strong one was suppresses nothing.
+    let mut run = [corner(11, 10, 0.05), corner(21, 20, 0.05)];
+    let n = suppress_non_maxima_cell(&mut run, xs, ys, &mut scores, &mut keep);
+    assert_eq!(n, 2);
+    assert!(scores.iter().all(|&s| s == 0.0));
 }

@@ -1,0 +1,1 @@
+`kornia_imgproc::features::CellGridOptions::suppress_non_maxima` (set with `CellGridOptions::with_suppress_non_maxima`): an optional strict 3x3 non-maximum suppression in each inset cell of `fast_detect_cells_u8_into`, applied before the per-cell corner count is checked, at any image width.

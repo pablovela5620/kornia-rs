@@ -8,7 +8,8 @@
 //!   consumers that already own a grid walker plug in here.
 //! * **Cells** — adaptive-threshold cell walker + NMS budget per cell. What
 //!   both ORB-SLAM3 and Basalt build on top of the raw detector.
-//!   `fast_detect_cells_u8_into` adds an ROI, a cell inset and reused buffers.
+//!   `fast_detect_cells_u8_into` adds an ROI, a cell inset, a 3x3
+//!   suppression per cell and reused buffers.
 //! * **Pyramid** — run `cells` across a caller-supplied pyramid and rescale
 //!   back to full-resolution coordinates. Pyramid geometry (scale factor,
 //!   number of levels, u8 vs u16) is the caller's problem — we only care
@@ -20,7 +21,10 @@ use crate::parallel::prelude::*;
 use kornia_image::Image;
 use std::ops::Range;
 
-use super::fast::{fast_detect_rows_u8_serial, fast_detect_rows_u8_serial_into};
+use super::fast::{
+    fast_detect_rows_u8_serial, fast_detect_rows_u8_serial_all_into,
+    fast_detect_rows_u8_serial_into,
+};
 
 /// Axis-aligned rectangle in image pixel coordinates.
 ///
@@ -303,17 +307,35 @@ pub struct CellGridOptions {
     /// Pixels skipped along every edge of each cell, so corners of
     /// neighbouring cells are at least `2 * cell_inset + 1` pixels apart.
     pub cell_inset: usize,
+    /// Keep only the corners whose response is strictly greater than that of
+    /// every other corner in their 3x3 neighbourhood within the inset cell
+    /// (equal neighbours suppress each other; pixels in the inset band and
+    /// outside the cell count as no corner), before the per-cell count is
+    /// checked against `target_per_cell`.
+    pub suppress_non_maxima: bool,
 }
 
 impl CellGridOptions {
-    /// A grid over `roi` with no cell inset.
+    /// A grid over `roi` with no cell inset and no suppression.
     pub fn new(roi: Rect) -> Self {
-        Self { roi, cell_inset: 0 }
+        Self {
+            roi,
+            cell_inset: 0,
+            suppress_non_maxima: false,
+        }
     }
 
     /// Sets the pixels skipped along every edge of each cell.
     pub fn with_cell_inset(self, cell_inset: usize) -> Self {
         Self { cell_inset, ..self }
+    }
+
+    /// Turns the 3x3 suppression in each inset cell on or off.
+    pub fn with_suppress_non_maxima(self, suppress_non_maxima: bool) -> Self {
+        Self {
+            suppress_non_maxima,
+            ..self
+        }
     }
 }
 
@@ -323,6 +345,9 @@ pub struct CellDetectScratch {
     raw: Vec<([usize; 2], f32)>,
     /// Per cell column of the current cell row: masked, empty or finished.
     done: Vec<bool>,
+    /// Response per pixel of one cell; all zero between calls.
+    scores: Vec<f32>,
+    keep: Vec<bool>,
 }
 
 /// Adaptive-threshold cell FAST detector that reuses caller-owned buffers.
@@ -347,11 +372,13 @@ pub struct CellDetectScratch {
 /// as in [`fast_detect_cells_u8`]; cells come grouped by cell row, not in
 /// `cell_id` order.
 ///
-/// On images 800 px or wider, the SIMD row kernel (AVX2 on x86_64, NEON on
-/// aarch64 unless `KORNIA_FAST_NEON=0`) drops a corner whose score is not
-/// above both neighbour scores in its 16 px block (a block edge counts as 0).
-/// The blocks start `max(cfg.border, 3)` px from the left image edge and can
-/// cross cell, ROI and inset edges; the scalar row-end columns are unfiltered.
+/// With `grid.suppress_non_maxima`, the suppression sees every FAST corner of
+/// the inset cell, at any image width. Without it, on images 800 px or wider,
+/// the SIMD row kernel (AVX2 on x86_64, NEON on aarch64 unless
+/// `KORNIA_FAST_NEON=0`) drops a corner whose score is not above both
+/// neighbour scores in its 16 px block (a block edge counts as 0). The blocks
+/// start `max(cfg.border, 3)` px from the left image edge and can cross cell,
+/// ROI and inset edges; the scalar row-end columns are unfiltered.
 /// It keeps this filtered kernel, which [`fast_detect_cells_u8`] has always
 /// run, so that both functions return the same keypoints on a full-image grid.
 ///
@@ -376,7 +403,7 @@ pub struct CellDetectScratch {
 ///
 /// let image = Image::<u8, 1>::from_size_val(ImageSize { width: 64, height: 48 }, 0).unwrap();
 /// let roi = Rect { x: 0, y: 0, w: 64, h: 48 };
-/// let grid = CellGridOptions::new(roi).with_cell_inset(2);
+/// let grid = CellGridOptions::new(roi).with_cell_inset(2).with_suppress_non_maxima(true);
 /// let cfg = CellDetectConfig { cell_size: 16, target_per_cell: 1, ..Default::default() };
 /// let occupancy = vec![false; 4 * 3];
 /// let mut scratch = CellDetectScratch::default();
@@ -440,6 +467,14 @@ fn detect_cells(
     let roi = grid.roi;
     let [x_end, y_end] = clipped_ends(image, roi);
     let (nx, ny) = grid_dims(x_end - roi.x, y_end - roi.y, cfg.cell_size);
+    // The wide-image kernel drops corners that are not a 1-D maximum in
+    // their SIMD block, across cell edges; the per-cell suppression needs
+    // every corner.
+    let detect_rows = if grid.suppress_non_maxima {
+        fast_detect_rows_u8_serial_all_into
+    } else {
+        fast_detect_rows_u8_serial_into
+    };
 
     let columns = |cx: usize| {
         let x = roi.x + cx * cfg.cell_size;
@@ -469,8 +504,7 @@ fn detect_cells(
             }
             let t_norm = (threshold / 255.0).clamp(0.0, 1.0);
             let raw = &mut s.raw;
-            let rows = rows.clone();
-            fast_detect_rows_u8_serial_into(image, t_norm, cfg.arc_length, cfg.border, rows, raw);
+            detect_rows(image, t_norm, cfg.arc_length, cfg.border, rows.clone(), raw);
             raw.retain(|&([_, x], _)| {
                 (roi.x..x_end).contains(&x) && {
                     let cx = column(x);
@@ -482,7 +516,16 @@ fn detect_cells(
             raw.sort_unstable_by_key(|&([y, x], _)| (column(x), y, x));
 
             for run in raw.chunk_by_mut(|a, b| column(a.0[1]) == column(b.0[1])) {
-                if run.len() < cfg.target_per_cell && rung != last_rung {
+                let cx = column(run[0].0[1]);
+                let n = if grid.suppress_non_maxima {
+                    let scores = &mut s.scores;
+                    let keep = &mut s.keep;
+                    suppress_non_maxima_cell(run, columns(cx), rows.clone(), scores, keep)
+                } else {
+                    run.len()
+                };
+                let run = &mut run[..n];
+                if n == 0 || (n < cfg.target_per_cell && rung != last_rung) {
                     continue;
                 }
                 if cfg.target_per_cell < run.len() {
@@ -490,7 +533,6 @@ fn detect_cells(
                     // stable sort would, without its buffer.
                     run.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
                 }
-                let cx = column(run[0].0[1]);
                 let cell_id = (cy * nx + cx) as u32;
                 let kept = run.iter().take(cfg.target_per_cell);
                 out.extend(kept.map(|&([y, x], response)| CellKeypoint {
@@ -502,6 +544,50 @@ fn detect_cells(
             }
         }
     }
+}
+
+/// Moves the corners of `run` whose response is strictly greater than that
+/// of every other corner in their 3x3 neighbourhood inside the `xs` x `ys`
+/// region to its front, in order, and returns how many there are. Every
+/// corner lies inside the region; pixels outside it count as no corner.
+/// `scores` is all zero before and after the call.
+pub(super) fn suppress_non_maxima_cell(
+    run: &mut [([usize; 2], f32)],
+    xs: Range<usize>,
+    ys: Range<usize>,
+    scores: &mut Vec<f32>,
+    keep: &mut Vec<bool>,
+) -> usize {
+    let w = xs.len();
+    let h = ys.len();
+    let pixel = |[y, x]: [usize; 2]| (y - ys.start) * w + (x - xs.start);
+    if scores.len() < w * h {
+        scores.resize(w * h, 0.0);
+    }
+    for &(p, response) in run.iter() {
+        scores[pixel(p)] = response;
+    }
+    let is_peak = |&(p, response): &([usize; 2], f32)| {
+        let lx = pixel(p) % w;
+        let ly = pixel(p) / w;
+        (ly.saturating_sub(1)..=(ly + 1).min(h - 1)).all(|ny| {
+            (lx.saturating_sub(1)..=(lx + 1).min(w - 1))
+                .all(|nx| (nx, ny) == (lx, ly) || scores[ny * w + nx] < response)
+        })
+    };
+    keep.clear();
+    keep.extend(run.iter().map(is_peak));
+    for &(p, _) in run.iter() {
+        scores[pixel(p)] = 0.0;
+    }
+    let mut kept = 0;
+    for (i, &peak) in keep.iter().enumerate() {
+        if peak {
+            run[kept] = run[i];
+            kept += 1;
+        }
+    }
+    kept
 }
 
 /// Run [`fast_detect_cells_u8`] across a caller-supplied pyramid and rescale

@@ -176,7 +176,7 @@ fn frontend_kernels_do_not_allocate_in_steady_state() -> Result<(), Box<dyn std:
         assert_eq!(n, 0, "remap_u8_table {quant:?}");
     }
 
-    // Cell FAST with a threshold cascade, an inset and a mask.
+    // Cell FAST with a threshold cascade, an inset, a mask and suppression.
     let cell_cfg = CellDetectConfig {
         cell_size: 50,
         threshold_cascade: vec![40.0, 20.0, 10.0, 5.0],
@@ -189,7 +189,8 @@ fn frontend_kernels_do_not_allocate_in_steady_state() -> Result<(), Box<dyn std:
         w: size.width,
         h: size.height,
     })
-    .with_cell_inset(2);
+    .with_cell_inset(2)
+    .with_suppress_non_maxima(true);
     let occupancy: Vec<bool> = (0..16 * 10).map(|i| i % 3 == 0).collect();
     let (mut cell_scratch, mut cell_kps) = (CellDetectScratch::default(), Vec::new());
     let n = steady_allocs(|| {
