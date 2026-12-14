@@ -271,6 +271,13 @@ fn bench_fast_cells(c: &mut Criterion) {
         ("into", full, None),
         ("into_half_occupied", full, Some(&half[..])),
         ("into_roi_inset3_half_occupied", roi, Some(&half[..96])),
+        // The settings of `opencv_fast_per_cell_nms`: a 3 px inset and 3x3
+        // suppression per cell.
+        (
+            "into_inset3_nms",
+            full.with_cell_inset(3).with_suppress_non_maxima(true),
+            None,
+        ),
     ] {
         group.bench_function(name, |b| {
             b.iter(|| {
@@ -303,6 +310,30 @@ fn bench_fast_cells(c: &mut Criterion) {
                     let view = img.roi(core::Rect::new(x0, y0, x1 - x0, y1 - y0)).unwrap();
                     for &t in &cfg.threshold_cascade {
                         features2d::fast(&view, &mut kps, t as i32, false).unwrap();
+                        if let Some(k) = kps.iter().map(|k| k.response()).reduce(f32::max) {
+                            best += k;
+                            break;
+                        }
+                    }
+                }
+                std::hint::black_box(best)
+            })
+        });
+        // OpenCV FAST-9 with suppression on the view of each cell, which
+        // leaves a 3 px border inside the view: the settings of
+        // `into_inset3_nms`. The arms do the same work, but OpenCV scores by
+        // threshold, so the suppression and the kept corner can differ.
+        group.bench_function("opencv_fast_per_cell_nms", |b| {
+            b.iter(|| {
+                let mut best = 0.0f32;
+                for (x, y) in (0..h)
+                    .step_by(50)
+                    .flat_map(|y| (0..w).step_by(50).map(move |x| (x, y)))
+                {
+                    let rect = core::Rect::new(x, y, 50.min(w - x), 50.min(h - y));
+                    let view = img.roi(rect).unwrap();
+                    for &t in &cfg.threshold_cascade {
+                        features2d::fast(&view, &mut kps, t as i32, true).unwrap();
                         if let Some(k) = kps.iter().map(|k| k.response()).reduce(f32::max) {
                             best += k;
                             break;
