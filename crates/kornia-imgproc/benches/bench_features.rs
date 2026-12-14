@@ -234,6 +234,46 @@ fn bench_orb_detect_extract_u8(c: &mut Criterion) {
     group.finish();
 }
 
+/// Cell FAST on a 752x480 EuRoC frame on one thread: the strongest corner per
+/// 50 px cell, trying thresholds 40, 20, 10 and 5 in turn.
+fn bench_fast_cells(c: &mut Criterion) {
+    let frame = load_mh01_gray_u8("mh01_frame1.png");
+    let mut group = c.benchmark_group("FastCells");
+    let cfg = CellDetectConfig {
+        cell_size: 50,
+        threshold_cascade: vec![40.0, 20.0, 10.0, 5.0],
+        target_per_cell: 1,
+        arc_length: 9,
+        border: 3,
+    };
+    let (w, h) = (frame.width(), frame.height());
+    let half: Vec<bool> = (0..w.div_ceil(50) * h.div_ceil(50))
+        .map(|i| i % 2 == 0)
+        .collect();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    group.bench_function("allocating", |b| {
+        b.iter(|| pool.install(|| std::hint::black_box(fast_detect_cells_u8(&frame, &cfg, None))))
+    });
+    let (mut scratch, mut out) = (CellDetectScratch::default(), Vec::new());
+    let grid = CellGridOptions {
+        roi: Rect { x: 0, y: 0, w, h },
+        cell_inset: 0,
+    };
+    for (name, occupancy) in [("into", None), ("into_half_occupied", Some(&half[..]))] {
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                fast_detect_cells_u8_into(&frame, &cfg, grid, occupancy, &mut scratch, &mut out)
+                    .unwrap();
+                std::hint::black_box(&out);
+            })
+        });
+    }
+    group.finish();
+}
+
 fn bench_descriptor_matching(c: &mut Criterion) {
     let frame0 = load_mh01_gray_f32("mh01_frame1.png");
     let frame1 = load_mh01_gray_f32("mh01_frame2.png");
@@ -409,7 +449,7 @@ criterion_group!(
     config = Criterion::default().warm_up_time(std::time::Duration::new(10, 0));
     targets = bench_harris_response, bench_dog_response, bench_fast_corner_detect,
               bench_orb_detect_extract, bench_orb_detect_extract_u8, bench_descriptor_matching,
-              bench_sift
+              bench_sift, bench_fast_cells
 );
 criterion_main!(benches);
 
