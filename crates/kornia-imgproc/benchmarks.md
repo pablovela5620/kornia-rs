@@ -884,9 +884,11 @@ at all.
 
 ## Cell FAST (`fast_detect_cells_u8_into`, CPU) — 2026-12-14
 
-`cargo bench -p kornia-imgproc --bench bench_features -- FastCells`. EuRoC MH_01 752x480, 50 px cells, thresholds 40/20/10/5, 1 corner per cell, one thread, `taskset -c 0,1`, minimum of 3 criterion medians, rustc 1.96.0. `allocating` is `fast_detect_cells_u8` in a 1-thread rayon pool; `into` gives the same keypoints; `into_half_occupied` masks every other cell.
+`cargo bench -p kornia-imgproc --bench bench_features --features opencv_bench -- FastCells` (OpenCV 4.13.0 from conda-forge, `opencv` crate 0.102.0). EuRoC MH_01 752x480, 50 px cells, thresholds 40/20/10/5, 1 corner per cell, one thread, `taskset -c 0,1`, minimum of 3 criterion medians, rustc 1.96.0. `allocating` is `fast_detect_cells_u8` in a 1-thread rayon pool; `into` gives the same keypoints; `into_half_occupied` masks every other cell; `into_roi_inset3_half_occupied` runs a centred 600x400 ROI (12x8 cells) with a 3 px inset and every other cell masked. The OpenCV arm runs `cv::FAST` (FAST-9, no non-max suppression) on each cell of `into`, its view 3 px wider on each side, so it tests the same pixels with the same thresholds and keeps 1 corner per cell. OpenCV scores a corner by the largest threshold at which it passes, so it can keep another corner; the outputs are not compared.
 
-| CPU | `allocating` | `into` | `into_half_occupied` |
-| --- | ---: | ---: | ---: |
-| NVIDIA GB10, Cortex-A725 (aarch64) | 12.5 ms | 2.43 ms | 1.75 ms |
-| Intel Core i5-8400 (x86_64) | 8.06 ms | 1.86 ms | 1.32 ms |
+| CPU | `allocating` | `into` | `into_half_occupied` | `into_roi_inset3_half_occupied` | OpenCV `FAST` per cell |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| NVIDIA GB10, Cortex-A725 (aarch64) | 12.5 ms | 2.43 ms | 1.75 ms | 1.85 ms | 1.13 ms |
+| AMD Ryzen 7 1700 (x86_64) | 12.3 ms | 2.64 ms | 1.89 ms | 1.93 ms | 1.76 ms |
+
+`into` takes 2.2x the time of the OpenCV arm on GB10 and 1.5x on the Ryzen 7 1700: each lower threshold runs FAST over the full image width of the cell row again, while OpenCV runs it again only on the cells that have no corner yet.
