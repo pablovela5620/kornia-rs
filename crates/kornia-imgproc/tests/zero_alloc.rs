@@ -136,6 +136,15 @@ fn frontend_kernels_do_not_allocate_in_steady_state() -> Result<(), Box<dyn std:
         });
         assert!(feats.len() > 900, "{} ORB features", feats.len());
         assert_eq!(n, 0, "OrbDetector::detect_and_extract_u8_into");
+
+        let keypoints = feats.keypoints_xy.clone();
+        let (mut described, mut mask) = (OrbFeatures::default(), Vec::new());
+        let n = steady_allocs(|| {
+            orb.describe_u8_into(&frame, &keypoints, &mut scratch, &mut described, &mut mask)
+                .unwrap()
+        });
+        assert!(described.len() > 900, "{} described", described.len());
+        assert_eq!(n, 0, "OrbDetector::describe_u8_into");
     }
 
     let png = kornia_io::png::read_image_png_mono8(
