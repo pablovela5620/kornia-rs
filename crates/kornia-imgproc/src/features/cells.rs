@@ -319,7 +319,17 @@ pub enum CellDetectError {
 }
 
 /// Cell grid of [`fast_detect_cells_u8_into`].
+///
+/// Build it with [`CellGridOptions::new`]. Outside this crate a struct
+/// literal does not compile, so a new option is not a breaking change:
+///
+/// ```compile_fail,E0639
+/// use kornia_imgproc::features::{CellGridOptions, Rect};
+/// let roi = Rect { x: 0, y: 0, w: 64, h: 48 };
+/// let grid = CellGridOptions { roi, cell_inset: 2 };
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CellGridOptions {
     /// Image region that the grid covers, in pixels. It is clipped to the
     /// image first; cell `0` starts at its top-left corner.
@@ -327,6 +337,18 @@ pub struct CellGridOptions {
     /// Pixels skipped along every edge of each cell, so corners of
     /// neighbouring cells are at least `2 * cell_inset + 1` pixels apart.
     pub cell_inset: usize,
+}
+
+impl CellGridOptions {
+    /// A grid over `roi` with no cell inset.
+    pub fn new(roi: Rect) -> Self {
+        Self { roi, cell_inset: 0 }
+    }
+
+    /// Sets the pixels skipped along every edge of each cell.
+    pub fn with_cell_inset(self, cell_inset: usize) -> Self {
+        Self { cell_inset, ..self }
+    }
 }
 
 /// Reusable buffers of [`fast_detect_cells_u8_into`].
@@ -380,7 +402,7 @@ pub struct CellDetectScratch {
 ///
 /// let image = Image::<u8, 1>::from_size_val(ImageSize { width: 64, height: 48 }, 0).unwrap();
 /// let roi = Rect { x: 0, y: 0, w: 64, h: 48 };
-/// let grid = CellGridOptions { roi, cell_inset: 2 };
+/// let grid = CellGridOptions::new(roi).with_cell_inset(2);
 /// let cfg = CellDetectConfig { cell_size: 16, target_per_cell: 1, ..Default::default() };
 /// let occupancy = vec![false; 4 * 3];
 /// let (mut scratch, mut out) = (CellDetectScratch::default(), Vec::new());

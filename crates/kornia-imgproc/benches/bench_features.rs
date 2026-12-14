@@ -258,10 +258,7 @@ fn bench_fast_cells(c: &mut Criterion) {
         b.iter(|| pool.install(|| std::hint::black_box(fast_detect_cells_u8(&frame, &cfg, None))))
     });
     let (mut scratch, mut out) = (CellDetectScratch::default(), Vec::new());
-    let grid = CellGridOptions {
-        roi: Rect { x: 0, y: 0, w, h },
-        cell_inset: 0,
-    };
+    let grid = CellGridOptions::new(Rect { x: 0, y: 0, w, h });
     for (name, occupancy) in [("into", None), ("into_half_occupied", Some(&half[..]))] {
         group.bench_function(name, |b| {
             b.iter(|| {

@@ -363,3 +363,19 @@ fn invalid_arguments_are_errors_and_clear_the_output() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn grid_options_start_with_no_inset_and_take_one() {
+    let roi = Rect {
+        x: 13,
+        y: 7,
+        w: 700,
+        h: 450,
+    };
+    let grid = CellGridOptions::new(roi);
+    assert_eq!(grid, CellGridOptions { roi, cell_inset: 0 });
+    assert_eq!(
+        grid.with_cell_inset(3),
+        CellGridOptions { roi, cell_inset: 3 }
+    );
+}

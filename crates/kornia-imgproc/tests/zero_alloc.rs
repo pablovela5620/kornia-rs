@@ -184,15 +184,13 @@ fn frontend_kernels_do_not_allocate_in_steady_state() -> Result<(), Box<dyn std:
         arc_length: 9,
         border: 3,
     };
-    let grid = CellGridOptions {
-        roi: Rect {
-            x: 0,
-            y: 0,
-            w: size.width,
-            h: size.height,
-        },
-        cell_inset: 2,
-    };
+    let grid = CellGridOptions::new(Rect {
+        x: 0,
+        y: 0,
+        w: size.width,
+        h: size.height,
+    })
+    .with_cell_inset(2);
     let occupancy: Vec<bool> = (0..16 * 10).map(|i| i % 3 == 0).collect();
     let (mut cell_scratch, mut cell_kps) = (CellDetectScratch::default(), Vec::new());
     let n = steady_allocs(|| {
