@@ -169,9 +169,15 @@ fn into_matches_a_per_cell_reference_with_roi_inset_and_mask() -> TestResult {
         w: 400,
         h: 400,
     };
+    // The full image with no inset checks `fast_detect_cells_u8` against this
+    // reference too, with its stable top-k sort.
+    let full = full_grid(&image).roi;
     let mut scratch = CellDetectScratch::default();
     let mut out = Vec::new();
     for (roi, border, inset, target) in [
+        (full, 3, 0, 1),
+        (full, 3, 0, 2),
+        (full, 8, 0, 4),
         (inside, 3, 2, 1),
         (inside, 3, 3, 4),
         (inside, 3, 2, 2),
@@ -199,6 +205,9 @@ fn into_matches_a_per_cell_reference_with_roi_inset_and_mask() -> TestResult {
         let mask: Vec<bool> = (0..cells).map(|i| (i / 3) % 2 == 0).collect();
         for occupancy in [None, Some(&mask[..])] {
             let expected = reference_cells(&image, &cfg, grid, occupancy);
+            if roi == full && inset == 0 {
+                assert_eq!(fast_detect_cells_u8(&image, &cfg, occupancy), expected);
+            }
             fast_detect_cells_u8_into(&image, &cfg, grid, occupancy, &mut scratch, &mut out)?;
             assert!(!expected.is_empty());
             assert_eq!(
