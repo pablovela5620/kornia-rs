@@ -9,7 +9,9 @@ use std::error::Error;
 use std::path::PathBuf;
 
 use kornia_image::Image;
-use kornia_imgproc::features::{OrbDetector, OrbFeatures, OrbScratch, PreparedOrbU8};
+use kornia_imgproc::features::{
+    hamming_distance, OrbDetector, OrbFeatures, OrbScratch, PreparedOrbU8,
+};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -48,10 +50,6 @@ fn single_scale(n_keypoints: usize) -> OrbDetector {
         n_keypoints,
         ..OrbDetector::default()
     }
-}
-
-fn hamming(a: &[u8; 32], b: &[u8; 32]) -> u32 {
-    a.iter().zip(b).map(|(x, y)| (x ^ y).count_ones()).sum()
 }
 
 /// Mean and order statistics of Hamming distances, printed so that a run
@@ -159,7 +157,7 @@ fn describe_u8_matches_f32_extract_at_same_scale() -> TestResult {
         .descriptors
         .iter()
         .zip(&f32_desc)
-        .map(|(a, b)| hamming(a, b))
+        .map(|(a, b)| hamming_distance(a, b))
         .collect();
     let mean = report_distances("u8 vs f32 extract", &dists);
     assert!(mean < 6.0, "mean Hamming distance {mean} bits");
@@ -171,7 +169,7 @@ fn describe_u8_matches_f32_extract_at_same_scale() -> TestResult {
             let nearest = f32_desc
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, b)| hamming(a, b));
+                .min_by_key(|(_, b)| hamming_distance(a, b));
             nearest.map(|(j, _)| j) == Some(i)
         })
         .count();
@@ -344,7 +342,7 @@ fn describe_u8_matches_reference_descriptors() -> TestResult {
         .descriptors
         .iter()
         .zip(&reference)
-        .map(|(d, r)| hamming(d, &r.desc))
+        .map(|(d, r)| hamming_distance(d, &r.desc))
         .collect();
     let mean = report_distances("u8 vs reference", &dists);
     let max = dists.iter().copied().max().unwrap_or(0);
