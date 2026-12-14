@@ -321,8 +321,9 @@ fn bench_fast_cells(c: &mut Criterion) {
         });
         // OpenCV FAST-9 with suppression on the view of each cell, which
         // leaves a 3 px border inside the view: the settings of
-        // `into_inset3_nms`. The arms do the same work, but OpenCV scores by
-        // threshold, so the suppression and the kept corner can differ.
+        // `into_inset3_nms`. With suppression OpenCV's response is its corner
+        // score, and kornia's FAST-9 score is that plus 1, over 255, so both
+        // arms rank corners in the same order.
         group.bench_function("opencv_fast_per_cell_nms", |b| {
             b.iter(|| {
                 let mut best = 0.0f32;

@@ -1105,6 +1105,40 @@ mod tests {
         }
     }
 
+    /// The per-cell suppression of `fast_detect_cells_u8_into`, with one
+    /// cell over each level, gives OpenCV's FAST-9 corners with suppression
+    /// and their responses (kornia's FAST-9 score is OpenCV's plus 1, / 255).
+    #[test]
+    fn cell_suppression_matches_cv_fast() {
+        use crate::features::{
+            fast_detect_cells_u8_into, CellDetectConfig, CellDetectScratch, CellGridOptions, Rect,
+        };
+        let fx = fixture();
+        let mut scratch = CellDetectScratch::default();
+        let mut out = Vec::new();
+        for (o, level) in fx.levels.iter().enumerate() {
+            let w = level.image.width();
+            let h = level.image.height();
+            let cfg = CellDetectConfig {
+                cell_size: w.max(h),
+                threshold_cascade: vec![20.0],
+                ..Default::default()
+            };
+            let roi = Rect { x: 0, y: 0, w, h };
+            let grid = CellGridOptions::new(roi).with_suppress_non_maxima(true);
+            fast_detect_cells_u8_into(&level.image, &cfg, grid, None, &mut scratch, &mut out)
+                .unwrap();
+            let score = |r: f32| (r * 255.0).round() as u8 - 1;
+            let mut got: Vec<_> = (out.iter())
+                .map(|k| (k.xy[0] as u32, k.xy[1] as u32, score(k.response)))
+                .collect();
+            let mut want = level.fast.clone();
+            got.sort_unstable();
+            want.sort_unstable();
+            assert_eq!(got, want, "level {o}");
+        }
+    }
+
     /// T3 + T4: per level, the kept keypoints (border filter, retainBest on
     /// FAST then on Harris) are OpenCV's, with its responses and angles.
     #[test]

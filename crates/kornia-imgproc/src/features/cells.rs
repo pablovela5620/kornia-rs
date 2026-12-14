@@ -551,6 +551,11 @@ fn detect_cells(
 /// region to its front, in order, and returns how many there are. Every
 /// corner lies inside the region; pixels outside it count as no corner.
 /// `scores` is all zero before and after the call.
+///
+/// `orb::cv`'s `nms_3x3` applies the same rule but does not fit here: it
+/// scans each corner row over the full image width (once per cell here),
+/// returns `CvKeypoint`s with u8 scores, and those saturate for `arc_length`
+/// 10 to 12, whose responses can exceed 1.0.
 pub(super) fn suppress_non_maxima_cell(
     run: &mut [([usize; 2], f32)],
     xs: Range<usize>,
