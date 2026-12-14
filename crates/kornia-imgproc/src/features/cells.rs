@@ -19,7 +19,7 @@ use crate::parallel::prelude::*;
 use kornia_image::Image;
 use std::ops::Range;
 
-use super::fast::fast_detect_rows_u8_serial;
+use super::fast::{fast_detect_rows_u8_serial, fast_detect_rows_u8_serial_into};
 
 /// Axis-aligned rectangle in image pixel coordinates.
 ///
@@ -191,7 +191,7 @@ fn fast_span(start: usize, end: usize, len: usize, border: usize) -> Range<usize
 ///
 /// Partitions the image into a grid of `cfg.cell_size` × `cfg.cell_size`
 /// cells (the final row/column may be smaller). For each cell not flagged
-/// in `occupancy`, runs [`fast_detect_rect_u8`] with the first threshold in
+/// in `occupancy`, runs FAST with the first threshold in
 /// `cfg.threshold_cascade`; if fewer than `cfg.target_per_cell` corners
 /// emerge, tries the next threshold in the cascade, and so on. The top-k by
 /// response within each cell are retained.
@@ -201,7 +201,7 @@ fn fast_span(start: usize, end: usize, len: usize, border: usize) -> Range<usize
 /// Basalt-style trackers to suppress cells that already contain tracked
 /// points without rebuilding the image.
 ///
-/// Cells are processed in parallel via rayon with the `rayon` feature (the
+/// Cell rows are processed in parallel via rayon with the `rayon` feature (the
 /// default), and one after the other on the calling thread without it.
 pub fn fast_detect_cells_u8(
     image: &Image<u8, 1>,
@@ -229,51 +229,88 @@ pub fn fast_detect_cells_u8(
         );
     }
 
-    (0..total_cells)
+    (0..ny)
         .into_par_iter()
-        .flat_map_iter(|cell_id| {
-            if occupancy.is_some_and(|occ| occ[cell_id]) {
-                return Vec::new().into_iter();
-            }
-            let cx = cell_id % nx;
-            let cy = cell_id / nx;
-            let rect = Rect {
-                x: cx * cfg.cell_size,
-                y: cy * cfg.cell_size,
-                w: cfg.cell_size,
-                h: cfg.cell_size,
-            };
-
-            let mut corners: Vec<FastCorner> = Vec::new();
-            for &thr in &cfg.threshold_cascade {
-                corners = fast_detect_rect_u8(image, rect, thr, cfg.arc_length, cfg.border);
-                if corners.len() >= cfg.target_per_cell {
-                    break;
-                }
-            }
-
-            if cfg.target_per_cell < corners.len() {
-                // Partial-sort: keep the top-k by response.
-                corners.sort_by(|a, b| {
-                    b.response
-                        .partial_cmp(&a.response)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-                corners.truncate(cfg.target_per_cell);
-            }
-
-            let cell_id_u32 = cell_id as u32;
-            corners
-                .into_iter()
-                .map(move |c| CellKeypoint {
-                    xy: c.xy,
-                    response: c.response,
-                    cell_id: cell_id_u32,
-                })
-                .collect::<Vec<_>>()
-                .into_iter()
+        .flat_map_iter(|cy| {
+            let row_mask = occupancy.map(|occ| &occ[cy * nx..(cy + 1) * nx]);
+            let mut row = Vec::new();
+            fast_detect_cell_row(image, cfg, cy, row_mask, &mut row);
+            // Cells finish out of order; the stable sort keeps each cell's order.
+            row.sort_by_key(|k| k.cell_id);
+            row.into_iter().map(move |k| CellKeypoint {
+                cell_id: (cy * nx) as u32 + k.cell_id,
+                ..k
+            })
         })
         .collect()
+}
+
+/// The cells of cell row `cy` of [`fast_detect_cells_u8`], with `cell_id`
+/// counted from the first cell of the row and cells in no fixed order.
+///
+/// Each threshold runs one FAST pass over the full image width, in place of
+/// one pass per cell; the row stops once each of its cells has its corners.
+fn fast_detect_cell_row(
+    image: &Image<u8, 1>,
+    cfg: &CellDetectConfig,
+    cy: usize,
+    row_mask: Option<&[bool]>,
+    out: &mut Vec<CellKeypoint>,
+) {
+    let w = image.width();
+    let h = image.height();
+    let nx = w.div_ceil(cfg.cell_size);
+    let columns = |cx: usize| {
+        let x = cx * cfg.cell_size;
+        fast_span(x, x + cfg.cell_size.min(w - x), w, cfg.border)
+    };
+    let column = |x: usize| x / cfg.cell_size;
+    let y = cy * cfg.cell_size;
+    let rows = fast_span(y, y + cfg.cell_size.min(h - y), h, cfg.border);
+    if rows.is_empty() {
+        return;
+    }
+    // A masked cell, or one inside the border margin, needs no pass.
+    let mut done: Vec<bool> = (0..nx)
+        .map(|cx| row_mask.is_some_and(|mask| mask[cx]) || columns(cx).is_empty())
+        .collect();
+    let mut raw = Vec::new();
+    let last_rung = cfg.threshold_cascade.len() - 1;
+
+    for (rung, &threshold) in cfg.threshold_cascade.iter().enumerate() {
+        if done.iter().all(|&d| d) {
+            break;
+        }
+        let t_norm = (threshold / 255.0).clamp(0.0, 1.0);
+        let rows = rows.clone();
+        fast_detect_rows_u8_serial_into(image, t_norm, cfg.arc_length, cfg.border, rows, &mut raw);
+        raw.retain(|&([_, x], _)| {
+            let cx = column(x);
+            !done[cx] && columns(cx).contains(&x)
+        });
+        // Sorting by cell, then row, keeps each cell's corners in the
+        // row-major order of the row kernel.
+        raw.sort_unstable_by_key(|&([y, x], _)| (column(x), y, x));
+
+        for run in raw.chunk_by_mut(|a, b| column(a.0[1]) == column(b.0[1])) {
+            if run.len() < cfg.target_per_cell && rung != last_rung {
+                continue;
+            }
+            if cfg.target_per_cell < run.len() {
+                // Ties keep the row-major order of the row kernel, as a
+                // stable sort would, without its buffer.
+                run.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            }
+            let cx = column(run[0].0[1]);
+            let kept = run.iter().take(cfg.target_per_cell);
+            out.extend(kept.map(|&([y, x], response)| CellKeypoint {
+                xy: [x as f32, y as f32],
+                response,
+                cell_id: cx as u32,
+            }));
+            done[cx] = true;
+        }
+    }
 }
 
 /// Run [`fast_detect_cells_u8`] across a caller-supplied pyramid and rescale
