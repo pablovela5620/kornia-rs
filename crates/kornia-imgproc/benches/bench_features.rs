@@ -277,6 +277,7 @@ fn bench_fast_cells(c: &mut Criterion) {
     }
     // OpenCV FAST-9 without suppression on each cell of `into`, the view 3 px
     // wider on each side (clipped to the image), as FAST skips 3 px of a view.
+    // Per cell it finds the corners and stops at the threshold of `into`, but
     // OpenCV scores by threshold, so the kept corner can differ.
     #[cfg(feature = "opencv_bench")]
     {
