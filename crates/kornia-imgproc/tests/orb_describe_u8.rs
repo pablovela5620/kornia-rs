@@ -54,6 +54,24 @@ fn hamming(a: &[u8; 32], b: &[u8; 32]) -> u32 {
     a.iter().zip(b).map(|(x, y)| (x ^ y).count_ones()).sum()
 }
 
+/// Mean and order statistics of Hamming distances, printed so that a run
+/// with `--nocapture` shows the numbers the PR quotes.
+fn report_distances(name: &str, dists: &[u32]) -> f32 {
+    let mut sorted = dists.to_vec();
+    sorted.sort_unstable();
+    let at = |p: usize| sorted[sorted.len().saturating_sub(1) * p / 100];
+    let mean = sorted.iter().sum::<u32>() as f32 / sorted.len().max(1) as f32;
+    eprintln!(
+        "{name}: n={} mean={mean:.2} median={} p95={} p99={} max={}",
+        sorted.len(),
+        at(50),
+        at(95),
+        at(99),
+        at(100)
+    );
+    mean
+}
+
 fn assert_same_features(a: &OrbFeatures, b: &OrbFeatures) {
     assert_eq!(a.keypoints_xy, b.keypoints_xy);
     assert_eq!(a.orientations, b.orientations);
@@ -137,13 +155,13 @@ fn describe_u8_matches_f32_extract_at_same_scale() -> TestResult {
     );
     assert_eq!(u8_out.descriptors.len(), f32_desc.len());
     let n = u8_out.descriptors.len();
-    let total: u32 = u8_out
+    let dists: Vec<u32> = u8_out
         .descriptors
         .iter()
         .zip(&f32_desc)
         .map(|(a, b)| hamming(a, b))
-        .sum();
-    let mean = total as f32 / n as f32;
+        .collect();
+    let mean = report_distances("u8 vs f32 extract", &dists);
     assert!(mean < 6.0, "mean Hamming distance {mean} bits");
     let nearest_is_same = u8_out
         .descriptors
@@ -157,6 +175,7 @@ fn describe_u8_matches_f32_extract_at_same_scale() -> TestResult {
             nearest.map(|(j, _)| j) == Some(i)
         })
         .count();
+    eprintln!("u8 vs f32 extract: nearest is same keypoint for {nearest_is_same} of {n}");
     assert!(100 * nearest_is_same >= 99 * n, "{nearest_is_same} of {n}");
     Ok(())
 }
@@ -257,8 +276,11 @@ fn prepared_describe_matches_one_shot_and_is_send_sync() -> TestResult {
                 })
             })
             .collect();
-        handles.into_iter().filter_map(|h| h.join().ok()).collect()
-    });
+        handles
+            .into_iter()
+            .map(|h| h.join().map_err(|_| "describe worker panicked"))
+            .collect::<Result<_, _>>()
+    })?;
 
     assert_eq!(threaded.len(), one_shot.len());
     for ((a, a_mask), (b, b_mask)) in one_shot.iter().zip(&threaded) {
@@ -324,7 +346,7 @@ fn describe_u8_matches_reference_descriptors() -> TestResult {
         .zip(&reference)
         .map(|(d, r)| hamming(d, &r.desc))
         .collect();
-    let mean = dists.iter().sum::<u32>() as f32 / dists.len() as f32;
+    let mean = report_distances("u8 vs reference", &dists);
     let max = dists.iter().copied().max().unwrap_or(0);
     assert!(mean <= 2.0, "mean Hamming distance {mean} bits");
     assert!(max <= 10, "max Hamming distance {max} bits");
