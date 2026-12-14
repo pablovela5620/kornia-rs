@@ -102,9 +102,11 @@ impl PreparedOrbU8<'_> {
     /// Intensity-centroid orientation and 256-bit rBRIEF descriptor at each
     /// `[col, row]` keypoint, on the prepared blur.
     ///
-    /// Same border rule and same bits as [`OrbDetector::describe_u8_into`]:
-    /// `mask[i]` tells whether `keypoints_xy[i]` is in `out`. `out` and
-    /// `mask` are cleared first.
+    /// Same border rule and same bits as [`OrbDetector::describe_u8_into`].
+    ///
+    /// # Arguments
+    ///
+    /// * `keypoints_xy`, `out`, `mask` - As in [`OrbDetector::describe_u8_into`].
     pub fn describe_into(
         &self,
         keypoints_xy: &[[f32; 2]],
@@ -1248,6 +1250,10 @@ impl OrbDetector {
     ///
     /// Returns an [`ImageError`] if the fallback blur (taken when the
     /// row-buffer blur does not apply) fails.
+    ///
+    /// # Example
+    ///
+    /// See [`Self::describe_u8_into`].
     pub fn prepare_describe_u8<'a>(
         &self,
         src: &'a Image<u8, 1>,
@@ -1305,6 +1311,11 @@ impl OrbDetector {
     /// orb.describe_u8_into(&img, &keypoints, &mut scratch, &mut out, &mut mask)?;
     /// assert_eq!(mask, [true, false]);
     /// assert_eq!(out.keypoints_xy, [[32.0, 24.0]]);
+    ///
+    /// // Blur once, then describe batches (also from threads: it is `Copy`).
+    /// let prepared = orb.prepare_describe_u8(&img, &mut scratch)?;
+    /// prepared.describe_into(&keypoints[..1], &mut out, &mut mask);
+    /// assert_eq!(mask, [true]);
     /// # Ok(())
     /// # }
     /// ```
@@ -1460,10 +1471,6 @@ impl OrbDetector {
 
         let scale = self.downscale.powi(octave as i32);
         let inv_scale = 1.0 / scale;
-        let (max_row, max_col) = (
-            height as isize - DESC_BORDER + 1,
-            width as isize - DESC_BORDER + 1,
-        );
         let oct_u8 = octave as u8;
         for cand in ws.survivors.iter() {
             // Full-resolution position and back, as `process_octave_u8`.
@@ -1472,8 +1479,7 @@ impl OrbDetector {
                 (r * inv_scale).round() as i32,
                 (c * inv_scale).round() as i32,
             );
-            let (ri, ci) = (kr as isize, kc as isize);
-            if !(DESC_BORDER - 1 < ri && ri < max_row && DESC_BORDER - 1 < ci && ci < max_col) {
+            if !inside_desc_border(kr as isize, kc as isize, width, height) {
                 continue;
             }
             out.descriptors
@@ -1543,8 +1549,17 @@ const BLUR_SIGMA: f32 = 2.0;
 /// orientation disk and the rotated BRIEF pattern stay inside the level.
 const DESC_BORDER: isize = 20;
 
-/// Fill `mask` with whether each keypoint, rounded, is at least
-/// [`DESC_BORDER`] px inside the `width` x `height` level; returns the count kept.
+/// Whether pixel `(r, c)` is at least [`DESC_BORDER`] px inside every border
+/// of a `width` x `height` level. The detector and the describe paths share
+/// it, so both keep the same keypoints.
+#[inline]
+fn inside_desc_border(r: isize, c: isize, width: usize, height: usize) -> bool {
+    let (max_row, max_col) = (height as isize - DESC_BORDER, width as isize - DESC_BORDER);
+    DESC_BORDER <= r && r <= max_row && DESC_BORDER <= c && c <= max_col
+}
+
+/// Fill `mask` with whether each keypoint, rounded, passes
+/// [`inside_desc_border`]; returns the count kept.
 fn fill_describe_mask(
     width: usize,
     height: usize,
@@ -1552,16 +1567,11 @@ fn fill_describe_mask(
     mask: &mut Vec<bool>,
 ) -> usize {
     mask.clear();
-    let (max_row, max_col) = (
-        height as isize - DESC_BORDER + 1,
-        width as isize - DESC_BORDER + 1,
-    );
     let mut kept = 0;
     for &[x, y] in keypoints_xy {
         // `as` saturates and maps NaN to 0, so NaN, infinite and huge
         // coordinates land outside the border and are dropped.
-        let (r, c) = (y.round() as isize, x.round() as isize);
-        let keep = DESC_BORDER - 1 < r && r < max_row && DESC_BORDER - 1 < c && c < max_col;
+        let keep = inside_desc_border(y.round() as isize, x.round() as isize, width, height);
         mask.push(keep);
         kept += usize::from(keep);
     }
