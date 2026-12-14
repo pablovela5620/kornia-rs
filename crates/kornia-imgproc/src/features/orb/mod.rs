@@ -8,5 +8,5 @@ static TRACE: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| std::env::var_os("KORNIA_ORB_TRACE").is_some());
 
 pub use cv::{OrbCvDetector, OrbCvScratch};
-pub use extractor::{OrbDetector, OrbFeatures, OrbScratch};
+pub use extractor::{OrbDetector, OrbFeatures, OrbScratch, PreparedOrbU8};
 pub use matcher::{match_orb_descriptors, OrbMatchConfig};

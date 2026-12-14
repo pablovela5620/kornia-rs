@@ -57,7 +57,8 @@ impl OrbFeatures {
     }
 }
 
-/// Caller-owned working memory of [`OrbDetector::detect_and_extract_u8_into`].
+/// Caller-owned working memory of [`OrbDetector::detect_and_extract_u8_into`],
+/// [`OrbDetector::prepare_describe_u8`], and [`OrbDetector::describe_u8_into`].
 ///
 /// Holds the pyramid levels, the blurred level, the FAST candidates and the
 /// octree nodes. Reusing one scratch across same-sized frames makes the
@@ -83,6 +84,70 @@ struct OctaveScratch {
     blurred: Vec<u8>,
     blur_ring: Vec<u8>,
     blur_padded: Vec<u8>,
+}
+
+/// A u8 image and its 7x7 Gaussian blur, ready to describe any number of
+/// keypoint batches without blurring again.
+///
+/// Created by [`OrbDetector::prepare_describe_u8`]. It borrows the image and
+/// the blurred buffer in [`OrbScratch`], so it is `Copy + Send + Sync`:
+/// several threads can describe batches of the same image at once.
+#[derive(Clone, Copy)]
+pub struct PreparedOrbU8<'a> {
+    src: &'a Image<u8, 1>,
+    blurred: &'a [u8],
+}
+
+impl PreparedOrbU8<'_> {
+    /// Intensity-centroid orientation and 256-bit rBRIEF descriptor at each
+    /// `[col, row]` keypoint, on the prepared blur.
+    ///
+    /// Same border rule and same bits as [`OrbDetector::describe_u8_into`]:
+    /// `mask[i]` tells whether `keypoints_xy[i]` is in `out`. `out` and
+    /// `mask` are cleared first.
+    pub fn describe_into(
+        &self,
+        keypoints_xy: &[[f32; 2]],
+        out: &mut OrbFeatures,
+        mask: &mut Vec<bool>,
+    ) {
+        out.clear();
+        let kept = fill_describe_mask(self.src.width(), self.src.height(), keypoints_xy, mask);
+        if kept == 0 {
+            return;
+        }
+        self.describe_masked_into(keypoints_xy, kept, out, mask);
+    }
+
+    fn describe_masked_into(
+        &self,
+        keypoints_xy: &[[f32; 2]],
+        kept: usize,
+        out: &mut OrbFeatures,
+        mask: &[bool],
+    ) {
+        let width = self.src.width();
+        let src_slice = self.src.as_slice();
+        let simd = orientation_simd_enabled();
+
+        out.keypoints_xy.reserve(kept);
+        out.orientations.reserve(kept);
+        out.descriptors.reserve(kept);
+        out.octaves.reserve(kept);
+
+        for (&[x, y], &keep) in keypoints_xy.iter().zip(mask.iter()) {
+            if !keep {
+                continue;
+            }
+            let (kr, kc) = (y.round() as i32, x.round() as i32);
+            let angle = orientation_u8_at(src_slice, width, kr as usize, kc as usize, simd);
+            out.descriptors
+                .push(brief_descriptor_u8_at(self.blurred, width, kr, kc, angle));
+            out.keypoints_xy.push([x, y]);
+            out.orientations.push(angle);
+            out.octaves.push(0);
+        }
+    }
 }
 
 /// ORB (Oriented FAST and Rotated BRIEF) feature detector and descriptor extractor.
@@ -1176,6 +1241,91 @@ impl OrbDetector {
         Ok(())
     }
 
+    /// Blur `src` once into `scratch` for [`PreparedOrbU8::describe_into`],
+    /// so that several keypoint batches on one image share one blur.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`ImageError`] if the fallback blur (taken when the
+    /// row-buffer blur does not apply) fails.
+    pub fn prepare_describe_u8<'a>(
+        &self,
+        src: &'a Image<u8, 1>,
+        scratch: &'a mut OrbScratch,
+    ) -> Result<PreparedOrbU8<'a>, ImageError> {
+        blur_7x7_u8_into(src, &mut scratch.octave)?;
+        let n = src.width() * src.height();
+        Ok(PreparedOrbU8 {
+            src,
+            blurred: &scratch.octave.blurred[..n],
+        })
+    }
+
+    /// Intensity-centroid orientation and 256-bit rBRIEF descriptor at each
+    /// `[col, row]` keypoint of a single u8 level, given by the caller (for
+    /// example a tracked point) instead of detected.
+    ///
+    /// The level gets the same 7x7 blur as each level of
+    /// [`Self::detect_and_extract_u8_into`], so a keypoint that detector
+    /// returns at octave 0 gets the same angle and descriptor here. A
+    /// keypoint is kept if its rounded position is at least 20 px inside
+    /// every border; NaN and infinite coordinates are dropped.
+    ///
+    /// # Arguments
+    ///
+    /// * `src` - The u8 image, described at full resolution.
+    /// * `keypoints_xy` - Keypoints as `[col, row]` pixel coordinates.
+    /// * `scratch` - Reusable working memory; the blur is skipped when no
+    ///   keypoint is kept.
+    /// * `out` - Cleared, then filled with the kept keypoints in input order,
+    ///   their angles (radians), descriptors and octave 0.
+    /// * `mask` - Cleared, then `mask[i]` tells whether `keypoints_xy[i]` is
+    ///   in `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`ImageError`] if the fallback blur (taken when the
+    /// row-buffer blur does not apply) fails.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use kornia_image::{Image, ImageError};
+    /// use kornia_imgproc::features::{OrbDetector, OrbFeatures, OrbScratch};
+    ///
+    /// # fn main() -> Result<(), ImageError> {
+    /// let size = [64, 48].into();
+    /// let data: Vec<u8> = (0..64 * 48).map(|i| (i * 37 % 251) as u8).collect();
+    /// let img = Image::<u8, 1>::new(size, data)?;
+    /// let orb = OrbDetector::default();
+    ///
+    /// let (mut scratch, mut out, mut mask) =
+    ///     (OrbScratch::default(), OrbFeatures::default(), Vec::new());
+    /// let keypoints = [[32.0, 24.0], [5.0, 5.0]];
+    /// orb.describe_u8_into(&img, &keypoints, &mut scratch, &mut out, &mut mask)?;
+    /// assert_eq!(mask, [true, false]);
+    /// assert_eq!(out.keypoints_xy, [[32.0, 24.0]]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn describe_u8_into(
+        &self,
+        src: &Image<u8, 1>,
+        keypoints_xy: &[[f32; 2]],
+        scratch: &mut OrbScratch,
+        out: &mut OrbFeatures,
+        mask: &mut Vec<bool>,
+    ) -> Result<(), ImageError> {
+        out.clear();
+        let kept = fill_describe_mask(src.width(), src.height(), keypoints_xy, mask);
+        if kept == 0 {
+            return Ok(());
+        }
+        let prepared = self.prepare_describe_u8(src, scratch)?;
+        prepared.describe_masked_into(keypoints_xy, kept, out, mask);
+        Ok(())
+    }
+
     /// [`Self::process_octave_u8`] on the calling thread with `ws` as working
     /// memory, appending the octave's features to `out`. Same steps and
     /// float operations, so the same output bits.
@@ -1188,7 +1338,6 @@ impl OrbDetector {
         out: &mut OrbFeatures,
     ) -> Result<(), ImageError> {
         const EDGE_THRESHOLD: usize = 19;
-        const DESC_BORDER: isize = 20;
         let (width, height) = (image.width(), image.height());
         let ta = trace.then(std::time::Instant::now);
 
@@ -1305,28 +1454,8 @@ impl OrbDetector {
         }
 
         let t_blur = trace.then(std::time::Instant::now);
-        let n = width * height;
-        if ws.blurred.len() < n {
-            ws.blurred.resize(n, 0);
-        }
-        let kernel = *ws
-            .blur_kernel
-            .get_or_insert_with(|| gaussian_kernel_7_q8(BLUR_SIGMA));
-        let blurred = &mut ws.blurred[..n];
-        if !gaussian_blur_7x7_u8_serial(
-            image.as_slice(),
-            blurred,
-            height,
-            width,
-            &kernel,
-            &kernel,
-            &mut ws.blur_ring,
-            &mut ws.blur_padded,
-        ) {
-            let mut dst = Image::from_size_val(image.size(), 0u8)?;
-            gaussian_blur_u8(image, &mut dst, (7, 7), (BLUR_SIGMA, BLUR_SIGMA))?;
-            blurred.copy_from_slice(dst.as_slice());
-        }
+        blur_7x7_u8_into(image, ws)?;
+        let blurred = &ws.blurred[..width * height];
         let t_brief = trace.then(std::time::Instant::now);
 
         let scale = self.downscale.powi(octave as i32);
@@ -1409,6 +1538,64 @@ impl OrbDetector {
 
 /// Sigma of the 7x7 Gaussian applied to each level before BRIEF (ORB-SLAM3).
 const BLUR_SIGMA: f32 = 2.0;
+
+/// Distance (pixels) a keypoint keeps from every border so that the
+/// orientation disk and the rotated BRIEF pattern stay inside the level.
+const DESC_BORDER: isize = 20;
+
+/// Fill `mask` with whether each keypoint, rounded, is at least
+/// [`DESC_BORDER`] px inside the `width` x `height` level; returns the count kept.
+fn fill_describe_mask(
+    width: usize,
+    height: usize,
+    keypoints_xy: &[[f32; 2]],
+    mask: &mut Vec<bool>,
+) -> usize {
+    mask.clear();
+    let (max_row, max_col) = (
+        height as isize - DESC_BORDER + 1,
+        width as isize - DESC_BORDER + 1,
+    );
+    let mut kept = 0;
+    for &[x, y] in keypoints_xy {
+        // `as` saturates and maps NaN to 0, so NaN, infinite and huge
+        // coordinates land outside the border and are dropped.
+        let (r, c) = (y.round() as isize, x.round() as isize);
+        let keep = DESC_BORDER - 1 < r && r < max_row && DESC_BORDER - 1 < c && c < max_col;
+        mask.push(keep);
+        kept += usize::from(keep);
+    }
+    kept
+}
+
+/// Blur `image` with the 7x7 Gaussian into `ws.blurred[..w * h]`, reusing
+/// the row buffers of `ws`.
+fn blur_7x7_u8_into(image: &Image<u8, 1>, ws: &mut OctaveScratch) -> Result<(), ImageError> {
+    let (width, height) = (image.width(), image.height());
+    let n = width * height;
+    if ws.blurred.len() < n {
+        ws.blurred.resize(n, 0);
+    }
+    let kernel = *ws
+        .blur_kernel
+        .get_or_insert_with(|| gaussian_kernel_7_q8(BLUR_SIGMA));
+    let blurred = &mut ws.blurred[..n];
+    if !gaussian_blur_7x7_u8_serial(
+        image.as_slice(),
+        blurred,
+        height,
+        width,
+        &kernel,
+        &kernel,
+        &mut ws.blur_ring,
+        &mut ws.blur_padded,
+    ) {
+        let mut dst = Image::from_size_val(image.size(), 0u8)?;
+        gaussian_blur_u8(image, &mut dst, (7, 7), (BLUR_SIGMA, BLUR_SIGMA))?;
+        blurred.copy_from_slice(dst.as_slice());
+    }
+    Ok(())
+}
 
 /// Keypoints, orientations, descriptors and octave indices of one processed octave.
 type ProcessedOctaveU8 = (Vec<[f32; 2]>, Vec<f32>, Vec<[u8; 32]>, Vec<u8>);
