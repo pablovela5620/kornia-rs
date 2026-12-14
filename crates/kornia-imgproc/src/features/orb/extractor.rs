@@ -474,7 +474,7 @@ impl OrbDetector {
         keypoints: &[(i32, i32)],
         orientations: &[f32],
     ) -> Result<(Vec<[u8; 32]>, Vec<bool>), ImageError> {
-        let mask = mask_border_keypoints_i32(octave_image.size(), keypoints, 20);
+        let mask = mask_border_keypoints_i32(octave_image.size(), keypoints, DESC_BORDER as i32);
 
         // Filter keypoints and orientations by mask
         let filtered_keypoints: Vec<_> = keypoints
@@ -813,7 +813,7 @@ impl OrbDetector {
         orientations: &[f32],
         trace: bool,
     ) -> Result<(Vec<[u8; 32]>, Vec<bool>), ImageError> {
-        let mask = mask_border_keypoints_i32(octave_image.size(), keypoints, 20);
+        let mask = mask_border_keypoints_i32(octave_image.size(), keypoints, DESC_BORDER as i32);
         let filtered_keypoints: Vec<_> = keypoints
             .iter()
             .zip(mask.iter())
