@@ -8,6 +8,7 @@
 //!   consumers that already own a grid walker plug in here.
 //! * **Cells** — adaptive-threshold cell walker + NMS budget per cell. What
 //!   both ORB-SLAM3 and Basalt build on top of the raw detector.
+//!   `fast_detect_cells_u8_into` adds an ROI, a cell inset and reused buffers.
 //! * **Pyramid** — run `cells` across a caller-supplied pyramid and rescale
 //!   back to full-resolution coordinates. Pyramid geometry (scale factor,
 //!   number of levels, u8 vs u16) is the caller's problem — we only care
@@ -201,6 +202,7 @@ fn fast_span(start: usize, end: usize, len: usize, border: usize) -> Range<usize
 /// Basalt-style trackers to suppress cells that already contain tracked
 /// points without rebuilding the image.
 ///
+/// It returns [`fast_detect_cells_u8_into`] on the full image, by `cell_id`.
 /// Cell rows are processed in parallel via rayon with the `rayon` feature (the
 /// default), and one after the other on the calling thread without it.
 pub fn fast_detect_cells_u8(
@@ -232,9 +234,18 @@ pub fn fast_detect_cells_u8(
     (0..ny)
         .into_par_iter()
         .flat_map_iter(|cy| {
+            let rect = Rect {
+                x: 0,
+                y: cy * cfg.cell_size,
+                w,
+                h: cfg.cell_size,
+            };
             let row_mask = occupancy.map(|occ| &occ[cy * nx..(cy + 1) * nx]);
+            let mut scratch = CellDetectScratch::default();
             let mut row = Vec::new();
-            fast_detect_cell_row(image, cfg, cy, row_mask, &mut row);
+            let grid = CellGridOptions::new(rect);
+            fast_detect_cells_u8_into(image, cfg, grid, row_mask, &mut scratch, &mut row)
+                .unwrap_or_else(|err| unreachable!("arguments checked above: {err}"));
             // Cells finish out of order; the stable sort keeps each cell's order.
             row.sort_by_key(|k| k.cell_id);
             row.into_iter().map(move |k| CellKeypoint {
@@ -245,72 +256,224 @@ pub fn fast_detect_cells_u8(
         .collect()
 }
 
-/// The cells of cell row `cy` of [`fast_detect_cells_u8`], with `cell_id`
-/// counted from the first cell of the row and cells in no fixed order.
+/// Errors of [`fast_detect_cells_u8_into`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum CellDetectError {
+    /// `threshold_cascade` has no threshold.
+    #[error("threshold_cascade must hold at least one threshold")]
+    EmptyThresholdCascade,
+    /// `cell_size` is zero.
+    #[error("cell_size must be positive")]
+    ZeroCellSize,
+    /// The inset leaves no pixel inside a cell.
+    #[error("cell_inset {cell_inset} leaves no pixel in a {cell_size} px cell")]
+    CellInsetTooLarge {
+        /// The inset that was passed, in pixels.
+        cell_inset: usize,
+        /// The cell side, in pixels.
+        cell_size: usize,
+    },
+    /// The occupancy mask does not have one entry per cell.
+    #[error("occupancy has {got} entries, the cell grid has {expected} cells")]
+    OccupancyLength {
+        /// Number of cells in the grid.
+        expected: usize,
+        /// Length of the mask that was passed.
+        got: usize,
+    },
+}
+
+/// Cell grid of [`fast_detect_cells_u8_into`].
 ///
-/// Each threshold runs one FAST pass over the full image width, in place of
-/// one pass per cell; the row stops once each of its cells has its corners.
-fn fast_detect_cell_row(
+/// Build it with [`CellGridOptions::new`]. Outside this crate a struct
+/// literal does not compile, so a new option is not a breaking change:
+///
+/// ```compile_fail,E0639
+/// use kornia_imgproc::features::{CellGridOptions, Rect};
+/// let roi = Rect { x: 0, y: 0, w: 64, h: 48 };
+/// let grid = CellGridOptions { roi, cell_inset: 2 };
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CellGridOptions {
+    /// Image region that the grid covers, in pixels. It is clipped to the
+    /// image first; cell `0` starts at its top-left corner.
+    pub roi: Rect,
+    /// Pixels skipped along every edge of each cell, so corners of
+    /// neighbouring cells are at least `2 * cell_inset + 1` pixels apart.
+    pub cell_inset: usize,
+}
+
+impl CellGridOptions {
+    /// A grid over `roi` with no cell inset.
+    pub fn new(roi: Rect) -> Self {
+        Self { roi, cell_inset: 0 }
+    }
+
+    /// Sets the pixels skipped along every edge of each cell.
+    pub fn with_cell_inset(self, cell_inset: usize) -> Self {
+        Self { cell_inset, ..self }
+    }
+}
+
+/// Reusable buffers of [`fast_detect_cells_u8_into`].
+#[derive(Debug, Default)]
+pub struct CellDetectScratch {
+    raw: Vec<([usize; 2], f32)>,
+    /// Per cell column of the current cell row: masked, empty or finished.
+    done: Vec<bool>,
+}
+
+/// Adaptive-threshold cell FAST detector that reuses caller-owned buffers.
+///
+/// FAST is the segment test of Rosten and Drummond, "Machine learning for
+/// high-speed corner detection" (ECCV 2006).
+///
+/// Splits `grid.roi` into `cfg.cell_size` cells (the last row and column may
+/// be smaller) and keeps up to `cfg.target_per_cell` corners per cell with the
+/// threshold cascade of [`fast_detect_cells_u8`]. A cell with no pixel left
+/// to test gets no keypoint and no error, as [`fast_detect_rect_u8`] on an
+/// empty rect: a last row or column `2 * grid.cell_inset` px or narrower, or a
+/// cell inside the `cfg.border` margin of the image.
+///
+/// `occupancy` (if `Some`) has one entry per cell in row-major order; `true`
+/// skips the cell. The keypoints of one cell are contiguous and ordered as in
+/// [`fast_detect_cells_u8`]; cells come grouped by cell row, not in `cell_id`
+/// order.
+///
+/// On images 800 px or wider, the SIMD row kernel (AVX2 on x86_64, NEON on
+/// aarch64 unless `KORNIA_FAST_NEON=0`) drops a corner whose score is not
+/// above both neighbour scores in its 16 px block (a block edge counts as 0).
+/// The blocks start `max(cfg.border, 3)` px from the left image edge and can
+/// cross cell, ROI and inset edges; the scalar row-end columns are unfiltered.
+///
+/// Cost: each threshold runs one FAST pass over the full image width per cell
+/// row, whatever the ROI and the number of open cells; a row stops once each
+/// of its cells has its corners. It runs on the calling thread. Once `scratch`
+/// and `out` have grown it allocates nothing, except on aarch64 with
+/// `KORNIA_FAST_NEON` set: the row kernel reads that variable into a `String`
+/// on each pass.
+///
+/// # Errors
+///
+/// [`CellDetectError`] if the cascade is empty, `cell_size` is zero,
+/// `2 * cell_inset >= cell_size`, or `occupancy` does not have one entry per
+/// cell. `out` is cleared in every case.
+///
+/// # Example
+///
+/// ```
+/// use kornia_image::{Image, ImageSize};
+/// use kornia_imgproc::features::*;
+///
+/// let image = Image::<u8, 1>::from_size_val(ImageSize { width: 64, height: 48 }, 0).unwrap();
+/// let roi = Rect { x: 0, y: 0, w: 64, h: 48 };
+/// let grid = CellGridOptions::new(roi).with_cell_inset(2);
+/// let cfg = CellDetectConfig { cell_size: 16, target_per_cell: 1, ..Default::default() };
+/// let occupancy = vec![false; 4 * 3];
+/// let mut scratch = CellDetectScratch::default();
+/// let mut out = Vec::new();
+/// fast_detect_cells_u8_into(&image, &cfg, grid, Some(&occupancy), &mut scratch, &mut out)?;
+/// assert!(out.is_empty());
+/// # Ok::<(), CellDetectError>(())
+/// ```
+pub fn fast_detect_cells_u8_into(
     image: &Image<u8, 1>,
     cfg: &CellDetectConfig,
-    cy: usize,
-    row_mask: Option<&[bool]>,
+    grid: CellGridOptions,
+    occupancy: Option<&[bool]>,
+    scratch: &mut CellDetectScratch,
     out: &mut Vec<CellKeypoint>,
-) {
+) -> Result<(), CellDetectError> {
+    out.clear();
+    if cfg.threshold_cascade.is_empty() {
+        return Err(CellDetectError::EmptyThresholdCascade);
+    }
+    if cfg.cell_size == 0 {
+        return Err(CellDetectError::ZeroCellSize);
+    }
+    if grid.cell_inset.saturating_mul(2) >= cfg.cell_size {
+        return Err(CellDetectError::CellInsetTooLarge {
+            cell_inset: grid.cell_inset,
+            cell_size: cfg.cell_size,
+        });
+    }
     let w = image.width();
     let h = image.height();
-    let nx = w.div_ceil(cfg.cell_size);
-    let columns = |cx: usize| {
-        let x = cx * cfg.cell_size;
-        fast_span(x, x + cfg.cell_size.min(w - x), w, cfg.border)
-    };
-    let column = |x: usize| x / cfg.cell_size;
-    let y = cy * cfg.cell_size;
-    let rows = fast_span(y, y + cfg.cell_size.min(h - y), h, cfg.border);
-    if rows.is_empty() {
-        return;
-    }
-    // A masked cell, or one inside the border margin, needs no pass.
-    let mut done: Vec<bool> = (0..nx)
-        .map(|cx| row_mask.is_some_and(|mask| mask[cx]) || columns(cx).is_empty())
-        .collect();
-    let mut raw = Vec::new();
-    let last_rung = cfg.threshold_cascade.len() - 1;
-
-    for (rung, &threshold) in cfg.threshold_cascade.iter().enumerate() {
-        if done.iter().all(|&d| d) {
-            break;
-        }
-        let t_norm = (threshold / 255.0).clamp(0.0, 1.0);
-        let rows = rows.clone();
-        fast_detect_rows_u8_serial_into(image, t_norm, cfg.arc_length, cfg.border, rows, &mut raw);
-        raw.retain(|&([_, x], _)| {
-            let cx = column(x);
-            !done[cx] && columns(cx).contains(&x)
+    let roi = grid.roi;
+    let x_end = roi.x.saturating_add(roi.w).min(w).max(roi.x);
+    let y_end = roi.y.saturating_add(roi.h).min(h).max(roi.y);
+    let (nx, ny) = grid_dims(x_end - roi.x, y_end - roi.y, cfg.cell_size);
+    if let Some(occ) = occupancy.filter(|occ| occ.len() != nx * ny) {
+        return Err(CellDetectError::OccupancyLength {
+            expected: nx * ny,
+            got: occ.len(),
         });
-        // Sorting by cell, then row, keeps each cell's corners in the
-        // row-major order of the row kernel.
-        raw.sort_unstable_by_key(|&([y, x], _)| (column(x), y, x));
+    }
 
-        for run in raw.chunk_by_mut(|a, b| column(a.0[1]) == column(b.0[1])) {
-            if run.len() < cfg.target_per_cell && rung != last_rung {
-                continue;
+    let columns = |cx: usize| {
+        let x = roi.x + cx * cfg.cell_size;
+        let x1 = (x + cfg.cell_size.min(x_end - x)).saturating_sub(grid.cell_inset);
+        fast_span(x.saturating_add(grid.cell_inset), x1, w, cfg.border)
+    };
+    let column = |x: usize| (x - roi.x) / cfg.cell_size;
+    let last_rung = cfg.threshold_cascade.len() - 1;
+    let s = scratch;
+    s.done.resize(nx, false);
+
+    for cy in 0..ny {
+        let y = roi.y + cy * cfg.cell_size;
+        let y1 = (y + cfg.cell_size.min(y_end - y)).saturating_sub(grid.cell_inset);
+        let rows = fast_span(y.saturating_add(grid.cell_inset), y1, h, cfg.border);
+        if rows.is_empty() {
+            continue;
+        }
+        for cx in 0..nx {
+            let masked = occupancy.is_some_and(|occ| occ[cy * nx + cx]);
+            s.done[cx] = masked || columns(cx).is_empty();
+        }
+
+        for (rung, &threshold) in cfg.threshold_cascade.iter().enumerate() {
+            if s.done.iter().all(|&done| done) {
+                break;
             }
-            if cfg.target_per_cell < run.len() {
-                // Ties keep the row-major order of the row kernel, as a
-                // stable sort would, without its buffer.
-                run.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            let t_norm = (threshold / 255.0).clamp(0.0, 1.0);
+            let raw = &mut s.raw;
+            let rows = rows.clone();
+            fast_detect_rows_u8_serial_into(image, t_norm, cfg.arc_length, cfg.border, rows, raw);
+            raw.retain(|&([_, x], _)| {
+                (roi.x..x_end).contains(&x) && {
+                    let cx = column(x);
+                    !s.done[cx] && columns(cx).contains(&x)
+                }
+            });
+            // Sorting by cell, then row, keeps each cell's corners in the
+            // row-major order of the row kernel.
+            raw.sort_unstable_by_key(|&([y, x], _)| (column(x), y, x));
+
+            for run in raw.chunk_by_mut(|a, b| column(a.0[1]) == column(b.0[1])) {
+                if run.len() < cfg.target_per_cell && rung != last_rung {
+                    continue;
+                }
+                if cfg.target_per_cell < run.len() {
+                    // Ties keep the row-major order of the row kernel, as a
+                    // stable sort would, without its buffer.
+                    run.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                }
+                let cx = column(run[0].0[1]);
+                let cell_id = (cy * nx + cx) as u32;
+                let kept = run.iter().take(cfg.target_per_cell);
+                out.extend(kept.map(|&([y, x], response)| CellKeypoint {
+                    xy: [x as f32, y as f32],
+                    response,
+                    cell_id,
+                }));
+                s.done[cx] = true;
             }
-            let cx = column(run[0].0[1]);
-            let kept = run.iter().take(cfg.target_per_cell);
-            out.extend(kept.map(|&([y, x], response)| CellKeypoint {
-                xy: [x as f32, y as f32],
-                response,
-                cell_id: cx as u32,
-            }));
-            done[cx] = true;
         }
     }
+    Ok(())
 }
 
 /// Run [`fast_detect_cells_u8`] across a caller-supplied pyramid and rescale
