@@ -172,22 +172,28 @@ fn into_matches_a_per_cell_reference_with_roi_inset_and_mask() -> TestResult {
     // The full image with no inset checks `fast_detect_cells_u8` against this
     // reference too, with its stable top-k sort.
     let full = full_grid(&image).roi;
+    // On the widened frame the in-block filter of the row kernel runs, and
+    // its 16 px blocks cross the ROI and inset edges.
+    let wide = widened(&image)?;
+    let wide_inside = Rect { w: 780, ..inside };
     let mut scratch = CellDetectScratch::default();
     let mut out = Vec::new();
-    for (roi, border, inset, target) in [
-        (full, 3, 0, 1),
-        (full, 3, 0, 2),
-        (full, 8, 0, 4),
-        (inside, 3, 2, 1),
-        (inside, 3, 3, 4),
-        (inside, 3, 2, 2),
-        (inside, 3, 0, usize::MAX),
-        (inside, 8, 2, 2),
-        (partly_outside, 3, 0, usize::MAX),
-        (partly_outside, 3, 3, 1),
+    for (image, roi, border, inset, target) in [
+        (&image, full, 3, 0, 1),
+        (&image, full, 3, 0, 2),
+        (&image, full, 8, 0, 4),
+        (&image, inside, 3, 2, 1),
+        (&image, inside, 3, 3, 4),
+        (&image, inside, 3, 2, 2),
+        (&image, inside, 3, 0, usize::MAX),
+        (&image, inside, 8, 2, 2),
+        (&image, partly_outside, 3, 0, usize::MAX),
+        (&image, partly_outside, 3, 3, 1),
         // Inset 4 leaves no pixel in the 8 px column.
-        (partly_outside, 3, 4, usize::MAX),
-        (partly_outside, 8, 1, 4),
+        (&image, partly_outside, 3, 4, usize::MAX),
+        (&image, partly_outside, 8, 1, 4),
+        (&wide, wide_inside, 3, 3, 2),
+        (&wide, wide_inside, 8, 1, usize::MAX),
     ] {
         let cfg = CellDetectConfig {
             border,
@@ -204,16 +210,17 @@ fn into_matches_a_per_cell_reference_with_roi_inset_and_mask() -> TestResult {
         let cells = w.div_ceil(48) * h.div_ceil(48);
         let mask: Vec<bool> = (0..cells).map(|i| (i / 3) % 2 == 0).collect();
         for occupancy in [None, Some(&mask[..])] {
-            let expected = reference_cells(&image, &cfg, grid, occupancy);
+            let expected = reference_cells(image, &cfg, grid, occupancy);
             if roi == full && inset == 0 {
-                assert_eq!(fast_detect_cells_u8(&image, &cfg, occupancy), expected);
+                assert_eq!(fast_detect_cells_u8(image, &cfg, occupancy), expected);
             }
-            fast_detect_cells_u8_into(&image, &cfg, grid, occupancy, &mut scratch, &mut out)?;
+            fast_detect_cells_u8_into(image, &cfg, grid, occupancy, &mut scratch, &mut out)?;
             assert!(!expected.is_empty());
             assert_eq!(
                 by_cell(out.clone()),
                 expected,
-                "roi {roi:?}, border {border}, inset {inset}, target {target}"
+                "width {}, roi {roi:?}, border {border}, inset {inset}, target {target}",
+                image.width()
             );
         }
     }
@@ -303,6 +310,18 @@ fn full_mask_and_roi_outside_the_image_give_no_keypoints() -> TestResult {
     };
     fast_detect_cells_u8_into(&image, &cfg, outside, None, &mut scratch, &mut out)?;
     assert!(out.is_empty());
+
+    let keep_none = config(50, &[20.0], 0);
+    fast_detect_cells_u8_into(
+        &image,
+        &keep_none,
+        full_grid(&image),
+        None,
+        &mut scratch,
+        &mut out,
+    )?;
+    assert!(out.is_empty());
+    assert!(fast_detect_cells_u8(&image, &keep_none, None).is_empty());
     Ok(())
 }
 
