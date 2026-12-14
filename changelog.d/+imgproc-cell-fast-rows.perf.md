@@ -1,0 +1,1 @@
+`kornia_imgproc::features::fast_detect_cells_u8` runs one FAST pass per cell row and threshold in place of one per cell and threshold. The output does not change. On one thread, on a 752x480 EuRoC frame with 50 px cells and four thresholds, it takes about a fifth of the time (12.5 ms to 2.57 ms on NVIDIA GB10, 12.1 ms to 2.67 ms on an AMD Ryzen 7 1700).

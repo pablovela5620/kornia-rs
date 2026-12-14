@@ -881,3 +881,14 @@ VPI is strong exactly where you would expect a fixed-function vision library to
 be: box blur is 13.4x the OpenCV CPU path at 4K, and warp-affine 9.2x. It is
 narrow, though. Sixteen of the forty-six operations in this matrix exist in VPI
 at all.
+
+## Cell FAST (`fast_detect_cells_u8`, CPU) — 2026-12-14
+
+`cargo bench -p kornia-imgproc --bench bench_features -- FastCells`. EuRoC MH_01 752x480, 50 px cells, thresholds 40/20/10/5, 1 corner per cell, one thread, `taskset -c 0,1`, minimum of 3 criterion medians, rustc 1.96.0. `allocating` is `fast_detect_cells_u8` in a 1-thread rayon pool. It runs one FAST pass over the full image width per cell row and threshold, and stops a cell row once each of its cells has its corners.
+
+| CPU | `allocating` |
+| --- | ---: |
+| NVIDIA GB10, Cortex-A725 (aarch64) | 2.57 ms |
+| AMD Ryzen 7 1700 (x86_64) | 2.67 ms |
+
+Before, `fast_detect_cells_u8` ran one full-width pass per cell and threshold: 12.5 ms on GB10 and 12.1 ms on the Ryzen 7 1700. At the default rayon thread count (no `taskset`, nice 19, minimum of 3 criterion medians), `fast_detect_cells_u8` takes 526 µs against 821 µs on `main` on GB10 (20 threads), and 207 µs against 395 µs on an AMD Ryzen 9 9950X3D (32 threads, a shared machine: medians spread by up to 2.8x). It now splits the frame into its 10 cell rows in place of 160 cells, so it keeps at most 10 threads busy on this frame.
