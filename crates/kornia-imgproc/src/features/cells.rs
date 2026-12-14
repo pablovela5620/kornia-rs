@@ -349,10 +349,13 @@ pub struct CellDetectScratch {
 /// to test gets no keypoint and no error, as [`fast_detect_rect_u8`] on an
 /// empty rect: a last row or column `2 * grid.cell_inset` px or narrower, or a
 /// cell inside the `cfg.border` margin of the image. On the full image, with
-/// no inset, it returns the same keypoints as [`fast_detect_cells_u8`]. On
-/// images 800 px or wider, the row kernel's 1-D maximum filter compares each
-/// corner with its left and right neighbours, also across cell, ROI and inset
-/// edges, as in [`fast_detect_cells_u8`]. Unlike it, it runs one row-range
+/// no inset, it returns the same keypoints as [`fast_detect_cells_u8`]. As
+/// there, on images 800 px or wider the SIMD path of the row kernel (AVX2 on
+/// x86_64, NEON on aarch64 unless `KORNIA_FAST_NEON=0`) drops a corner whose
+/// score is not above both neighbour scores in its 16 px block, a block edge
+/// counting as 0; the blocks start `max(cfg.border, 3)` px from the image's
+/// left edge and can cross cell, ROI and inset edges, and the scalar columns
+/// at the row end are not filtered. Unlike it, it runs one row-range
 /// FAST pass per threshold for a whole cell row, so each threshold costs the
 /// full image width, whatever the ROI and the number of open cells; it stops
 /// once every cell of the row has its corners, and allocates nothing once
