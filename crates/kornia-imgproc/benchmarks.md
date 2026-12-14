@@ -907,3 +907,14 @@ The Ryzen 9 9950X3D is a shared machine (1-minute load average 13 to 40 during t
 On GB10 the 3 medians of each arm spread by 0.7 % or less. The Ryzen 9 9950X3D is a shared machine (1-minute load average 9 to 13 during the runs), so its medians spread by up to 3.1 %, and by 15 % for `into`.
 
 `into` takes 2.2x the time of the OpenCV arm on GB10 and 1.9x on the Ryzen 9 9950X3D. Each lower threshold runs FAST over the full image width of the cell row again, while OpenCV runs it again only on the cells that have no corner yet; the OpenCV arm also computes no scores. A pass bounded to the columns of the open cells needs a change to the row kernel in `features/fast.rs`, which this change leaves as it is while kornia-rs #1249 changes that file.
+
+### Cell FAST with per-cell suppression
+
+Same command, input and settings. `into_inset3_nms` adds a 3 px inset and the 3x3 suppression per cell. These are the settings of `opencv_fast_per_cell_nms`: `cv::FAST` (TYPE_9_16, non-max suppression) on the view of each cell, which leaves a 3 px border inside the view.
+
+| CPU | `into` | `into_inset3_nms` | OpenCV `FAST` per cell, with suppression |
+| --- | ---: | ---: | ---: |
+| NVIDIA GB10, Cortex-A725 (aarch64) | 2.43 ms | 2.80 ms | 1.13 ms |
+| AMD Ryzen 7 1700 (x86_64) | 2.63 ms | 2.94 ms | 1.99 ms |
+
+The suppression adds 15 % to `into` on GB10 and 12 % on the Ryzen 7 1700. `into_inset3_nms` takes 2.5x the time of the OpenCV arm on GB10 and 1.5x on the Ryzen 7 1700, for the reason given in the section above: each lower threshold scans the full width of the cell row again. The two arms need not keep the same pixel. OpenCV scores a corner by the largest threshold at which it passes; kornia scores it by the sum of absolute ring differences divided by 255. So the suppression and the top-1 can keep different corners. The bench does not compare the outputs.
