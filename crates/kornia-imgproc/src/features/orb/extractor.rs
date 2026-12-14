@@ -102,11 +102,7 @@ impl PreparedOrbU8<'_> {
     /// Intensity-centroid orientation and 256-bit rBRIEF descriptor at each
     /// `[col, row]` keypoint, on the prepared blur.
     ///
-    /// Same border rule and same bits as [`OrbDetector::describe_u8_into`].
-    ///
-    /// # Arguments
-    ///
-    /// * `keypoints_xy`, `out`, `mask` - As in [`OrbDetector::describe_u8_into`].
+    /// Same arguments, border rule and bits as [`OrbDetector::describe_u8_into`].
     pub fn describe_into(
         &self,
         keypoints_xy: &[[f32; 2]],
@@ -114,29 +110,18 @@ impl PreparedOrbU8<'_> {
         mask: &mut Vec<bool>,
     ) {
         out.clear();
-        let kept = fill_describe_mask(self.src.width(), self.src.height(), keypoints_xy, mask);
-        if kept == 0 {
-            return;
-        }
-        self.describe_masked_into(keypoints_xy, kept, out, mask);
+        fill_describe_mask(self.src.width(), self.src.height(), keypoints_xy, mask);
+        self.describe_masked_into(keypoints_xy, out, mask);
     }
 
     fn describe_masked_into(
         &self,
         keypoints_xy: &[[f32; 2]],
-        kept: usize,
         out: &mut OrbFeatures,
         mask: &[bool],
     ) {
-        let width = self.src.width();
-        let src_slice = self.src.as_slice();
+        let (width, src_slice) = (self.src.width(), self.src.as_slice());
         let simd = orientation_simd_enabled();
-
-        out.keypoints_xy.reserve(kept);
-        out.orientations.reserve(kept);
-        out.descriptors.reserve(kept);
-        out.octaves.reserve(kept);
-
         for (&[x, y], &keep) in keypoints_xy.iter().zip(mask.iter()) {
             if !keep {
                 continue;
@@ -1248,8 +1233,7 @@ impl OrbDetector {
     ///
     /// # Errors
     ///
-    /// Returns an [`ImageError`] if the fallback blur (taken when the
-    /// row-buffer blur does not apply) fails.
+    /// Returns an [`ImageError`] if the fallback blur fails.
     ///
     /// # Example
     ///
@@ -1260,11 +1244,8 @@ impl OrbDetector {
         scratch: &'a mut OrbScratch,
     ) -> Result<PreparedOrbU8<'a>, ImageError> {
         blur_7x7_u8_into(src, &mut scratch.octave)?;
-        let n = src.width() * src.height();
-        Ok(PreparedOrbU8 {
-            src,
-            blurred: &scratch.octave.blurred[..n],
-        })
+        let blurred = &scratch.octave.blurred[..src.width() * src.height()];
+        Ok(PreparedOrbU8 { src, blurred })
     }
 
     /// Intensity-centroid orientation and 256-bit rBRIEF descriptor at each
@@ -1291,8 +1272,7 @@ impl OrbDetector {
     ///
     /// # Errors
     ///
-    /// Returns an [`ImageError`] if the fallback blur (taken when the
-    /// row-buffer blur does not apply) fails.
+    /// Returns an [`ImageError`] if the fallback blur fails.
     ///
     /// # Example
     ///
@@ -1301,9 +1281,8 @@ impl OrbDetector {
     /// use kornia_imgproc::features::{OrbDetector, OrbFeatures, OrbScratch};
     ///
     /// # fn main() -> Result<(), ImageError> {
-    /// let size = [64, 48].into();
     /// let data: Vec<u8> = (0..64 * 48).map(|i| (i * 37 % 251) as u8).collect();
-    /// let img = Image::<u8, 1>::new(size, data)?;
+    /// let img = Image::<u8, 1>::new([64, 48].into(), data)?;
     /// let orb = OrbDetector::default();
     ///
     /// let (mut scratch, mut out, mut mask) =
@@ -1334,7 +1313,7 @@ impl OrbDetector {
             return Ok(());
         }
         let prepared = self.prepare_describe_u8(src, scratch)?;
-        prepared.describe_masked_into(keypoints_xy, kept, out, mask);
+        prepared.describe_masked_into(keypoints_xy, out, mask);
         Ok(())
     }
 
@@ -1480,7 +1459,7 @@ impl OrbDetector {
                 (r * inv_scale).round() as i32,
                 (c * inv_scale).round() as i32,
             );
-            if !inside_desc_border(kr as isize, kc as isize, width, height) {
+            if !inside_border(kr as isize, kc as isize, width, height, DESC_BORDER) {
                 continue;
             }
             out.descriptors
@@ -1550,17 +1529,16 @@ const BLUR_SIGMA: f32 = 2.0;
 /// orientation disk and the rotated BRIEF pattern stay inside the level.
 const DESC_BORDER: isize = 20;
 
-/// Whether pixel `(r, c)` is at least [`DESC_BORDER`] px inside every border
-/// of a `width` x `height` level. The detector and the describe paths share
-/// it, so both keep the same keypoints.
+/// Whether pixel `(r, c)` is at least `border` px inside every edge of a
+/// `width` x `height` level. Every border mask here calls it, so the
+/// detectors and the describe paths keep the same keypoints.
 #[inline]
-fn inside_desc_border(r: isize, c: isize, width: usize, height: usize) -> bool {
-    let (max_row, max_col) = (height as isize - DESC_BORDER, width as isize - DESC_BORDER);
-    DESC_BORDER <= r && r <= max_row && DESC_BORDER <= c && c <= max_col
+fn inside_border(r: isize, c: isize, width: usize, height: usize, border: isize) -> bool {
+    border <= r && r <= height as isize - border && border <= c && c <= width as isize - border
 }
 
 /// Fill `mask` with whether each keypoint, rounded, passes
-/// [`inside_desc_border`]; returns the count kept.
+/// [`inside_border`] at [`DESC_BORDER`]; returns the count kept.
 fn fill_describe_mask(
     width: usize,
     height: usize,
@@ -1572,7 +1550,8 @@ fn fill_describe_mask(
     for &[x, y] in keypoints_xy {
         // `as` saturates and maps NaN to 0, so NaN, infinite and huge
         // coordinates land outside the border and are dropped.
-        let keep = inside_desc_border(y.round() as isize, x.round() as isize, width, height);
+        let (r, c) = (y.round() as isize, x.round() as isize);
+        let keep = inside_border(r, c, width, height, DESC_BORDER);
         mask.push(keep);
         kept += usize::from(keep);
     }
@@ -1692,15 +1671,7 @@ fn mask_border_keypoints(size: ImageSize, keypoints: &[[usize; 2]], distance: i3
 
     keypoints
         .iter()
-        .map(|[r, c]| {
-            let min = distance.saturating_sub(1);
-            let max_row = rows as isize - distance as isize + 1;
-            let max_col = cols as isize - distance as isize + 1;
-            let r = *r as isize;
-            let c = *c as isize;
-
-            (min as isize) < r && r < max_row && (min as isize) < c && c < max_col
-        })
+        .map(|[r, c]| inside_border(*r as isize, *c as isize, cols, rows, distance as isize))
         .collect()
 }
 
@@ -2248,15 +2219,7 @@ fn mask_border_keypoints_i32(
 
     keypoints
         .iter()
-        .map(|(r, c)| {
-            let min = distance.saturating_sub(1);
-            let max_row = rows as isize - distance as isize + 1;
-            let max_col = cols as isize - distance as isize + 1;
-            let r = *r as isize;
-            let c = *c as isize;
-
-            (min as isize) < r && r < max_row && (min as isize) < c && c < max_col
-        })
+        .map(|(r, c)| inside_border(*r as isize, *c as isize, cols, rows, distance as isize))
         .collect()
 }
 
