@@ -1,8 +1,11 @@
-//! Tests for the cell rows of `fast_detect_cells_u8`.
+//! Tests for `fast_detect_cells_u8_into`.
 
-use super::{fast_detect_cells_u8, fast_detect_rect_u8, CellDetectConfig, CellKeypoint, Rect};
+use super::{
+    fast_detect_cells_u8, fast_detect_cells_u8_into, fast_detect_rect_u8, CellDetectConfig,
+    CellDetectError, CellDetectScratch, CellGridOptions, CellKeypoint, Rect,
+};
 use crate::test_fixtures::frame;
-use kornia_image::Image;
+use kornia_image::{Image, ImageSize};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -19,6 +22,14 @@ fn widened(image: &Image<u8, 1>) -> Result<Image<u8, 1>, Box<dyn std::error::Err
     Ok(Image::new([w + 80, h].into(), pixels)?)
 }
 
+fn rect(x: usize, y: usize, w: usize, h: usize) -> Rect {
+    Rect { x, y, w, h }
+}
+
+fn full_grid(image: &Image<u8, 1>) -> CellGridOptions {
+    CellGridOptions::new(rect(0, 0, image.width(), image.height()))
+}
+
 fn config(cell_size: usize, cascade: &[f32], target_per_cell: usize) -> CellDetectConfig {
     CellDetectConfig {
         cell_size,
@@ -29,28 +40,36 @@ fn config(cell_size: usize, cascade: &[f32], target_per_cell: usize) -> CellDete
 }
 
 /// One cell at a time through `fast_detect_rect_u8`: the per-cell threshold
-/// cascade and mask written out directly.
+/// cascade, inset and mask written out directly.
 fn reference_cells(
     image: &Image<u8, 1>,
     cfg: &CellDetectConfig,
+    grid: CellGridOptions,
     occupancy: Option<&[bool]>,
 ) -> Vec<CellKeypoint> {
-    let nx = image.width().div_ceil(cfg.cell_size);
-    let ny = image.height().div_ceil(cfg.cell_size);
+    let x_end = grid.roi.x_end().min(image.width());
+    let y_end = grid.roi.y_end().min(image.height());
+    let nx = (x_end - grid.roi.x).div_ceil(cfg.cell_size);
+    let ny = (y_end - grid.roi.y).div_ceil(cfg.cell_size);
+    let inset = grid.cell_inset;
     let mut out = Vec::new();
     for cell in 0..nx * ny {
         if occupancy.is_some_and(|occ| occ[cell]) {
             continue;
         }
-        let rect = Rect {
-            x: (cell % nx) * cfg.cell_size,
-            y: (cell / nx) * cfg.cell_size,
-            w: cfg.cell_size,
-            h: cfg.cell_size,
+        let x = grid.roi.x + (cell % nx) * cfg.cell_size;
+        let y = grid.roi.y + (cell / nx) * cfg.cell_size;
+        let w = cfg.cell_size.min(x_end - x);
+        let h = cfg.cell_size.min(y_end - y);
+        let inner = Rect {
+            x: x + inset,
+            y: y + inset,
+            w: w.saturating_sub(2 * inset),
+            h: h.saturating_sub(2 * inset),
         };
         let mut corners = Vec::new();
         for &threshold in &cfg.threshold_cascade {
-            corners = fast_detect_rect_u8(image, rect, threshold, cfg.arc_length, cfg.border);
+            corners = fast_detect_rect_u8(image, inner, threshold, cfg.arc_length, cfg.border);
             if corners.len() >= cfg.target_per_cell {
                 break;
             }
@@ -68,6 +87,99 @@ fn reference_cells(
     out
 }
 
+#[test]
+fn into_matches_the_allocating_detector_over_the_full_image() -> TestResult {
+    let narrow = frame("mh01_frame1.png");
+    let wide = widened(&narrow)?;
+    let cfgs = [
+        CellDetectConfig::default(),
+        config(50, &[40.0, 20.0, 10.0, 5.0], 1),
+        config(40, &[30.0, 15.0], 3),
+        config(64, &[60.0], usize::MAX),
+    ];
+    let mut scratch = CellDetectScratch::default();
+    let mut out = Vec::new();
+    for image in [&narrow, &wide] {
+        let grid = full_grid(image);
+        for cfg in &cfgs {
+            let nx = image.width().div_ceil(cfg.cell_size);
+            let ny = image.height().div_ceil(cfg.cell_size);
+            let mask: Vec<bool> = (0..nx * ny).map(|i| i % 3 == 1).collect();
+            for occupancy in [None, Some(&mask[..])] {
+                let expected = fast_detect_cells_u8(image, cfg, occupancy);
+                fast_detect_cells_u8_into(image, cfg, grid, occupancy, &mut scratch, &mut out)?;
+                // The output groups cells by cell row; the stable sort keeps
+                // the order inside each cell.
+                out.sort_by_key(|k| k.cell_id);
+                assert!(!expected.is_empty());
+                assert_eq!(
+                    out,
+                    expected,
+                    "width {}, cell size {}",
+                    image.width(),
+                    cfg.cell_size
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn into_matches_a_per_cell_reference_with_roi_inset_and_mask() -> TestResult {
+    let image = frame("mh01_frame1.png");
+    let inside = rect(13, 7, 700, 450);
+    // Clipped to 152 x 180 px: the last cell column is 8 px wide.
+    let partly_outside = rect(600, 300, 400, 400);
+    let full = full_grid(&image).roi;
+    // On the widened frame the in-block filter of the row kernel runs, and
+    // its 16 px blocks cross the ROI and inset edges.
+    let wide = widened(&image)?;
+    let wide_inside = Rect { w: 780, ..inside };
+    let mut scratch = CellDetectScratch::default();
+    let mut out = Vec::new();
+    for (image, roi, border, inset, target) in [
+        (&image, full, 3, 0, 1),
+        (&image, full, 3, 0, 2),
+        (&image, full, 8, 0, 4),
+        (&image, inside, 3, 2, 1),
+        (&image, inside, 3, 3, 4),
+        (&image, inside, 3, 2, 2),
+        (&image, inside, 3, 0, usize::MAX),
+        (&image, inside, 8, 2, 2),
+        (&image, partly_outside, 3, 0, usize::MAX),
+        (&image, partly_outside, 3, 3, 1),
+        // Inset 4 leaves no pixel in the 8 px column.
+        (&image, partly_outside, 3, 4, usize::MAX),
+        (&image, partly_outside, 8, 1, 4),
+        (&wide, wide_inside, 3, 3, 2),
+        (&wide, wide_inside, 8, 1, usize::MAX),
+    ] {
+        let cfg = CellDetectConfig {
+            border,
+            ..config(48, &[40.0, 20.0, 10.0, 5.0], target)
+        };
+        let grid = CellGridOptions::new(roi).with_cell_inset(inset);
+        let w = roi.w.min(image.width() - roi.x);
+        let h = roi.h.min(image.height() - roi.y);
+        let cells = w.div_ceil(48) * h.div_ceil(48);
+        let mask: Vec<bool> = (0..cells).map(|i| (i / 3) % 2 == 0).collect();
+        for occupancy in [None, Some(&mask[..])] {
+            let expected = reference_cells(image, &cfg, grid, occupancy);
+            fast_detect_cells_u8_into(image, &cfg, grid, occupancy, &mut scratch, &mut out)?;
+            out.sort_by_key(|k| k.cell_id);
+            assert!(!expected.is_empty());
+            assert_eq!(
+                out,
+                expected,
+                "width {}, roi {roi:?}, border {border}, inset {inset}, target {target}",
+                image.width()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The reference keeps the stable top-k sort of the per-cell detector that
 /// `fast_detect_cells_u8` replaced, so this pins its output to that one.
 fn assert_matches_the_per_cell_reference(cell_size: usize) -> TestResult {
@@ -76,6 +188,7 @@ fn assert_matches_the_per_cell_reference(cell_size: usize) -> TestResult {
     // its 16 px blocks cross cell edges.
     let wide = widened(&narrow)?;
     for image in [&narrow, &wide] {
+        let full = full_grid(image);
         let cells = image.width().div_ceil(cell_size) * image.height().div_ceil(cell_size);
         let mask: Vec<bool> = (0..cells).map(|i| (i / 3) % 2 == 0).collect();
         for (border, target) in [(3, 1), (3, 2), (8, 4), (3, usize::MAX)] {
@@ -84,7 +197,7 @@ fn assert_matches_the_per_cell_reference(cell_size: usize) -> TestResult {
                 ..config(cell_size, &[40.0, 20.0, 10.0, 5.0], target)
             };
             for occupancy in [None, Some(&mask[..])] {
-                let expected = reference_cells(image, &cfg, occupancy);
+                let expected = reference_cells(image, &cfg, full, occupancy);
                 assert!(!expected.is_empty());
                 assert_eq!(
                     fast_detect_cells_u8(image, &cfg, occupancy),
@@ -117,8 +230,142 @@ fn allocating_detector_matches_the_reference_with_a_last_cell_row_in_the_border(
 }
 
 #[test]
-fn a_target_of_zero_gives_no_keypoints() {
+fn isolated_peaks_count_only_inside_their_inset_cells() -> TestResult {
+    let size: ImageSize = [192, 128].into();
+    let mut pixels = vec![0u8; size.width * size.height];
+    // Cells 2 and 5 start at x = 114 and test x from 117 on: the peak at
+    // x = 115 is in the inset band, the one at x = 117 on the first column.
+    for (x, y) in [(30, 30), (80, 30), (115, 30), (30, 80), (80, 80), (117, 80)] {
+        pixels[y * size.width + x] = 255;
+    }
+    let image = Image::new(size, pixels)?;
+    let grid = CellGridOptions::new(rect(14, 14, 150, 100)).with_cell_inset(3);
+    let cfg = config(50, &[40.0, 20.0, 10.0, 5.0], 1);
+    let mut scratch = CellDetectScratch::default();
+    let mut out = Vec::new();
+    fast_detect_cells_u8_into(&image, &cfg, grid, None, &mut scratch, &mut out)?;
+    let mut found: Vec<(u32, [f32; 2])> = out.iter().map(|k| (k.cell_id, k.xy)).collect();
+    found.sort_by_key(|f| f.0);
+    assert_eq!(
+        found,
+        [
+            (0, [30.0, 30.0]),
+            (1, [80.0, 30.0]),
+            (3, [30.0, 80.0]),
+            (4, [80.0, 80.0]),
+            (5, [117.0, 80.0])
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_full_mask_gives_no_keypoints() -> TestResult {
     let image = frame("mh01_frame1.png");
-    assert!(!fast_detect_cells_u8(&image, &config(50, &[20.0], 2), None).is_empty());
-    assert!(fast_detect_cells_u8(&image, &config(50, &[20.0], 0), None).is_empty());
+    let cfg = config(50, &[20.0], 2);
+    let full = full_grid(&image);
+    let mut scratch = CellDetectScratch::default();
+    let mut out = Vec::new();
+    fast_detect_cells_u8_into(&image, &cfg, full, None, &mut scratch, &mut out)?;
+    assert!(!out.is_empty());
+
+    let mask = vec![true; image.width().div_ceil(50) * image.height().div_ceil(50)];
+    fast_detect_cells_u8_into(&image, &cfg, full, Some(&mask), &mut scratch, &mut out)?;
+    assert!(out.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_roi_outside_the_image_gives_no_keypoints() -> TestResult {
+    let image = frame("mh01_frame1.png");
+    let cfg = config(50, &[20.0], 2);
+    let outside = CellGridOptions::new(rect(1000, 0, 64, 64));
+    let mut scratch = CellDetectScratch::default();
+    let mut out = Vec::new();
+    fast_detect_cells_u8_into(&image, &cfg, outside, None, &mut scratch, &mut out)?;
+    assert!(out.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_target_of_zero_gives_no_keypoints() -> TestResult {
+    let image = frame("mh01_frame1.png");
+    let full = full_grid(&image);
+    let mut scratch = CellDetectScratch::default();
+    let mut out = Vec::new();
+    let keep_two = config(50, &[20.0], 2);
+    fast_detect_cells_u8_into(&image, &keep_two, full, None, &mut scratch, &mut out)?;
+    assert!(!out.is_empty());
+
+    let keep_none = config(50, &[20.0], 0);
+    fast_detect_cells_u8_into(&image, &keep_none, full, None, &mut scratch, &mut out)?;
+    assert!(out.is_empty());
+    assert!(fast_detect_cells_u8(&image, &keep_none, None).is_empty());
+    Ok(())
+}
+
+#[test]
+fn invalid_arguments_are_errors_and_clear_the_output() {
+    let image = frame("mh01_frame1.png");
+    let grid = full_grid(&image);
+    let mut scratch = CellDetectScratch::default();
+    let stale = CellKeypoint {
+        xy: [1.0, 1.0],
+        response: 1.0,
+        cell_id: 0,
+    };
+    let mut out = Vec::new();
+    let mut run = |cfg: &CellDetectConfig, grid: CellGridOptions, occupancy: Option<&[bool]>| {
+        out.push(stale);
+        let result =
+            fast_detect_cells_u8_into(&image, cfg, grid, occupancy, &mut scratch, &mut out);
+        assert!(out.is_empty());
+        result
+    };
+
+    assert_eq!(
+        run(&config(50, &[], 1), grid, None),
+        Err(CellDetectError::EmptyThresholdCascade)
+    );
+    assert_eq!(
+        run(&config(0, &[20.0], 1), grid, None),
+        Err(CellDetectError::ZeroCellSize)
+    );
+    let cfg = config(50, &[20.0], 1);
+    assert_eq!(
+        run(&cfg, grid.with_cell_inset(25), None),
+        Err(CellDetectError::CellInsetTooLarge {
+            cell_inset: 25,
+            cell_size: 50
+        })
+    );
+    // A region outside the image has no cell, so only an empty mask fits.
+    let outside = CellGridOptions::new(rect(1000, 0, 64, 64));
+    assert_eq!(
+        run(&cfg, outside, Some(&[false; 5])),
+        Err(CellDetectError::OccupancyLength {
+            expected: 0,
+            got: 5
+        })
+    );
+    assert_eq!(run(&cfg, outside, Some(&[])), Ok(()));
+    // 752 x 480 in 50 px cells is a 16 x 10 grid.
+    assert_eq!(
+        run(&cfg, grid, Some(&[false; 150])),
+        Err(CellDetectError::OccupancyLength {
+            expected: 160,
+            got: 150
+        })
+    );
+}
+
+#[test]
+fn grid_options_start_with_no_inset_and_take_one() {
+    let roi = rect(13, 7, 700, 450);
+    let grid = CellGridOptions::new(roi);
+    assert_eq!(grid, CellGridOptions { roi, cell_inset: 0 });
+    assert_eq!(
+        grid.with_cell_inset(3),
+        CellGridOptions { roi, cell_inset: 3 }
+    );
 }
