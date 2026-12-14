@@ -19,6 +19,7 @@
 //! [`PyramidKeypoint`]) so adding fields later is non-breaking.
 use crate::parallel::prelude::*;
 use kornia_image::Image;
+use std::ops::Range;
 
 use super::fast::{fast_detect_rows_u8_serial, fast_detect_rows_u8_serial_into};
 
@@ -147,15 +148,9 @@ pub fn fast_detect_rect_u8(
     arc_length: usize,
     border: usize,
 ) -> Vec<FastCorner> {
-    let margin = border.max(3);
-    let w = image.width();
-    let h = image.height();
-
-    let x0 = rect.x.max(margin);
-    let y0 = rect.y.max(margin);
-    let x1 = rect.x_end().min(w.saturating_sub(margin));
-    let y1 = rect.y_end().min(h.saturating_sub(margin));
-    if x1 <= x0 || y1 <= y0 {
+    let xs = fast_span(rect.x, rect.x_end(), image.width(), border);
+    let ys = fast_span(rect.y, rect.y_end(), image.height(), border);
+    if xs.is_empty() || ys.is_empty() {
         return Vec::new();
     }
 
@@ -164,11 +159,11 @@ pub fn fast_detect_rect_u8(
     // filtering is ~1 compare per emitted candidate — cheaper than duplicating
     // the ~600-line row kernel for a column bound.
     let t_norm = (threshold / 255.0).clamp(0.0, 1.0);
-    let raw = fast_detect_rows_u8_serial(image, t_norm, arc_length, border, y0..y1);
+    let raw = fast_detect_rows_u8_serial(image, t_norm, arc_length, border, ys);
 
     let mut out = Vec::with_capacity(raw.len());
     for ([y, x], r) in raw {
-        if x >= x0 && x < x1 {
+        if xs.contains(&x) {
             out.push(FastCorner {
                 xy: [x as f32, y as f32],
                 response: r,
@@ -184,6 +179,35 @@ fn grid_dims(image_w: usize, image_h: usize, cell_size: usize) -> (usize, usize)
     let nx = image_w.div_ceil(cell_size);
     let ny = image_h.div_ceil(cell_size);
     (nx, ny)
+}
+
+/// The part of `start..end` that FAST tests on an axis of `len` pixels: at
+/// least `max(border, 3)` px (the ring radius) from both edges.
+#[inline]
+fn fast_span(start: usize, end: usize, len: usize, border: usize) -> Range<usize> {
+    let margin = border.max(3);
+    start.max(margin)..end.min(len.saturating_sub(margin))
+}
+
+/// The threshold-cascade rule of both cell detectors, applied to the corners
+/// a cell found at one threshold. Returns `false` when the cell needs the
+/// next threshold; otherwise keeps the `target` strongest corners.
+fn finish_cell(corners: &mut Vec<FastCorner>, target: usize, last_rung: bool) -> bool {
+    if corners.len() < target && !last_rung {
+        return false;
+    }
+    if target < corners.len() {
+        // The position tie-break keeps the row-major order of the row kernel
+        // for equal responses, without the buffer of a stable sort.
+        corners.sort_unstable_by(|a, b| {
+            b.response
+                .total_cmp(&a.response)
+                .then(a.xy[1].total_cmp(&b.xy[1]))
+                .then(a.xy[0].total_cmp(&b.xy[0]))
+        });
+        corners.truncate(target);
+    }
+    true
 }
 
 /// Adaptive-threshold cell-based FAST detector.
@@ -217,6 +241,7 @@ pub fn fast_detect_cells_u8(
     let h = image.height();
     let (nx, ny) = grid_dims(w, h, cfg.cell_size);
     let total_cells = nx * ny;
+    let last_rung = cfg.threshold_cascade.len() - 1;
     if let Some(occ) = occupancy {
         assert_eq!(
             occ.len(),
@@ -244,21 +269,11 @@ pub fn fast_detect_cells_u8(
             };
 
             let mut corners: Vec<FastCorner> = Vec::new();
-            for &thr in &cfg.threshold_cascade {
+            for (rung, &thr) in cfg.threshold_cascade.iter().enumerate() {
                 corners = fast_detect_rect_u8(image, rect, thr, cfg.arc_length, cfg.border);
-                if corners.len() >= cfg.target_per_cell {
+                if finish_cell(&mut corners, cfg.target_per_cell, rung == last_rung) {
                     break;
                 }
-            }
-
-            if cfg.target_per_cell < corners.len() {
-                // Partial-sort: keep the top-k by response.
-                corners.sort_by(|a, b| {
-                    b.response
-                        .partial_cmp(&a.response)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-                corners.truncate(cfg.target_per_cell);
             }
 
             let cell_id_u32 = cell_id as u32;
@@ -406,14 +421,10 @@ pub fn fast_detect_cells_u8_into(
         return Ok(());
     }
 
-    // Same bounds as `fast_detect_rect_u8` on the inset cell.
-    let margin = cfg.border.max(3);
-    let (x_max, y_max) = (w.saturating_sub(margin), h.saturating_sub(margin));
-    let cell_x = |cx: usize| roi.x + cx * cell_size;
-    let cell_w = |cx: usize| cell_size.min(x_end - cell_x(cx));
     let columns = |cx: usize| {
-        let x1 = (cell_x(cx) + cell_w(cx)).saturating_sub(inset).min(x_max);
-        cell_x(cx).saturating_add(inset).max(margin)..x1
+        let x = roi.x + cx * cell_size;
+        let x1 = (x + cell_size.min(x_end - x)).saturating_sub(inset);
+        fast_span(x.saturating_add(inset), x1, w, cfg.border)
     };
     let column = |x: usize| (x - roi.x) / cell_size;
     let last_rung = cfg.threshold_cascade.len() - 1;
@@ -422,10 +433,9 @@ pub fn fast_detect_cells_u8_into(
 
     for cy in 0..ny {
         let y = roi.y + cy * cell_size;
-        let cell_h = cell_size.min(y_end - y);
-        let y0 = y.saturating_add(inset).max(margin);
-        let y1 = (y + cell_h).saturating_sub(inset).min(y_max);
-        if y1 <= y0 {
+        let y1 = (y + cell_size.min(y_end - y)).saturating_sub(inset);
+        let rows = fast_span(y.saturating_add(inset), y1, h, cfg.border);
+        if rows.is_empty() {
             continue;
         }
         let mut remaining = 0;
@@ -441,7 +451,8 @@ pub fn fast_detect_cells_u8_into(
             }
             let t_norm = (threshold / 255.0).clamp(0.0, 1.0);
             let raw = &mut s.raw;
-            fast_detect_rows_u8_serial_into(image, t_norm, cfg.arc_length, cfg.border, y0..y1, raw);
+            let rows = rows.clone();
+            fast_detect_rows_u8_serial_into(image, t_norm, cfg.arc_length, cfg.border, rows, raw);
             raw.retain(|&([_, x], _)| {
                 (roi.x..x_end).contains(&x) && {
                     let cx = column(x);
@@ -460,31 +471,15 @@ pub fn fast_detect_cells_u8_into(
                         xy: [x as f32, y as f32],
                         response,
                     }));
-                let n = s.corners.len();
-                if n == 0 || (n < cfg.target_per_cell && rung != last_rung) {
+                if !finish_cell(&mut s.corners, cfg.target_per_cell, rung == last_rung) {
                     continue;
                 }
-                if cfg.target_per_cell < n {
-                    // Ties keep row-major order, as the stable sort of
-                    // `fast_detect_cells_u8` does, without its buffer.
-                    s.corners.sort_unstable_by(|a, b| {
-                        b.response
-                            .total_cmp(&a.response)
-                            .then(a.xy[1].total_cmp(&b.xy[1]))
-                            .then(a.xy[0].total_cmp(&b.xy[0]))
-                    });
-                }
                 let cell_id = (cy * nx + cx) as u32;
-                out.extend(
-                    s.corners
-                        .iter()
-                        .take(cfg.target_per_cell)
-                        .map(|c| CellKeypoint {
-                            xy: c.xy,
-                            response: c.response,
-                            cell_id,
-                        }),
-                );
+                out.extend(s.corners.iter().map(|c| CellKeypoint {
+                    xy: c.xy,
+                    response: c.response,
+                    cell_id,
+                }));
                 s.done[cx] = true;
                 remaining -= 1;
             }
