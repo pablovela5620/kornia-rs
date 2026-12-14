@@ -258,13 +258,52 @@ fn bench_fast_cells(c: &mut Criterion) {
         b.iter(|| pool.install(|| std::hint::black_box(fast_detect_cells_u8(&frame, &cfg, None))))
     });
     let (mut scratch, mut out) = (CellDetectScratch::default(), Vec::new());
-    let grid = CellGridOptions::new(Rect { x: 0, y: 0, w, h });
-    for (name, occupancy) in [("into", None), ("into_half_occupied", Some(&half[..]))] {
+    let full = CellGridOptions::new(Rect { x: 0, y: 0, w, h });
+    // A tracker's setting: a centred ROI of 12x8 cells, a 3 px inset, a mask.
+    let (x, y, w, h) = (76, 40, 600, 400);
+    let roi = CellGridOptions::new(Rect { x, y, w, h }).with_cell_inset(3);
+    for (name, grid, occupancy) in [
+        ("into", full, None),
+        ("into_half_occupied", full, Some(&half[..])),
+        ("into_roi_inset3_half_occupied", roi, Some(&half[..96])),
+    ] {
         group.bench_function(name, |b| {
             b.iter(|| {
                 fast_detect_cells_u8_into(&frame, &cfg, grid, occupancy, &mut scratch, &mut out)
                     .unwrap();
                 std::hint::black_box(&out);
+            })
+        });
+    }
+    // OpenCV FAST-9 without suppression on each cell of `into`, the view 3 px
+    // wider on each side (clipped to the image), as FAST skips 3 px of a view.
+    // OpenCV scores by threshold, so the kept corner can differ.
+    #[cfg(feature = "opencv_bench")]
+    {
+        use opencv::{core, features2d, prelude::*};
+        core::set_num_threads(1).unwrap();
+        let (w, h) = (frame.width() as i32, frame.height() as i32);
+        let img = core::Mat::new_rows_cols_with_data(h, w, frame.as_slice()).unwrap();
+        let mut kps = core::Vector::<core::KeyPoint>::new();
+        group.bench_function("opencv_fast_per_cell", |b| {
+            b.iter(|| {
+                let mut best = 0.0f32;
+                for (x, y) in (0..h)
+                    .step_by(50)
+                    .flat_map(|y| (0..w).step_by(50).map(move |x| (x, y)))
+                {
+                    let (x0, y0) = ((x - 3).max(0), (y - 3).max(0));
+                    let (x1, y1) = ((x + 53).min(w), (y + 53).min(h));
+                    let view = img.roi(core::Rect::new(x0, y0, x1 - x0, y1 - y0)).unwrap();
+                    for &t in &cfg.threshold_cascade {
+                        features2d::fast(&view, &mut kps, t as i32, false).unwrap();
+                        if let Some(k) = kps.iter().map(|k| k.response()).reduce(f32::max) {
+                            best += k;
+                            break;
+                        }
+                    }
+                }
+                std::hint::black_box(best)
             })
         });
     }
