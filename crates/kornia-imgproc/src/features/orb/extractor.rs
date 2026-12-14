@@ -1282,7 +1282,8 @@ impl OrbDetector {
     /// * `src` - The u8 image, described at full resolution.
     /// * `keypoints_xy` - Keypoints as `[col, row]` pixel coordinates.
     /// * `scratch` - Reusable working memory; the blur is skipped when no
-    ///   keypoint is kept.
+    ///   keypoint is kept. A warm call does not allocate on aarch64 and on
+    ///   x86-64 with AVX2; elsewhere the fallback blur allocates per call.
     /// * `out` - Cleared, then filled with the kept keypoints in input order,
     ///   their angles (radians), descriptors and octave 0.
     /// * `mask` - Cleared, then `mask[i]` tells whether `keypoints_xy[i]` is
