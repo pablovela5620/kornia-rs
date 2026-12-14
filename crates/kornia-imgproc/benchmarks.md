@@ -881,3 +881,14 @@ VPI is strong exactly where you would expect a fixed-function vision library to
 be: box blur is 13.4x the OpenCV CPU path at 4K, and warp-affine 9.2x. It is
 narrow, though. Sixteen of the forty-six operations in this matrix exist in VPI
 at all.
+
+## ORB describe at given keypoints, u8 (`orb_describe_u8`) - 2026-12-14
+
+Time in ms on `tests/data/mh01_frame1.png` (752x480), one thread pinned with `taskset -c 0,1`, minimum over 3 rounds of the median. Commands: `cargo bench -p kornia-imgproc --bench bench_features -- orb_describe_u8` and `python crates/kornia-imgproc/examples/bench_opencv_orb_describe.py` (OpenCV 5.1.0, Python 3.12.16). OpenCV reads the angles from the keypoints; the kornia arms compute them. CPUs: NVIDIA DGX Spark (GB10, pinned to Cortex-A725 cores, aarch64) and x86_64 desktop, Intel Core i5-8400 (AVX2).
+
+| Arm | GB10 500 kp | GB10 1000 kp | GB10 2000 kp | i5-8400 500 kp | i5-8400 1000 kp | i5-8400 2000 kp |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `extract_f32` (f32 `extract`, angles given) | 6.87 | 8.52 | 11.8 | 9.10 | 12.8 | 20.0 |
+| `describe_u8_into` | 0.851 | 1.51 | 2.80 | 0.916 | 1.69 | 3.24 |
+| `prepared` (`PreparedOrbU8::describe_into`, blur hoisted) | 0.653 | 1.31 | 2.62 | 0.770 | 1.54 | 3.08 |
+| OpenCV `ORB.compute` (`nlevels=1`, `setNumThreads(1)`) | 1.30 | 1.79 | 2.77 | 1.03 | 1.75 | 3.18 |
