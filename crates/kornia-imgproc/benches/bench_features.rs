@@ -264,6 +264,12 @@ fn bench_orb_describe_u8(c: &mut Criterion) {
         let keypoints = spread_keypoints(frame.width(), frame.height(), n_kp);
         let (mut scratch, mut out, mut mask) =
             (OrbScratch::default(), OrbFeatures::default(), Vec::new());
+        // Angles for `extract_f32`, outside every closure: a filtered run
+        // skips the other arms, and each arm must still get the same inputs.
+        orb.describe_u8_into(&frame, &keypoints, &mut scratch, &mut out, &mut mask)
+            .unwrap();
+        assert_eq!(out.orientations.len(), n_kp);
+        let angles = out.orientations.clone();
         group.bench_with_input(BenchmarkId::new("describe_u8_into", n_kp), &n_kp, |b, _| {
             b.iter(|| {
                 orb.describe_u8_into(&frame, &keypoints, &mut scratch, &mut out, &mut mask)
@@ -285,7 +291,6 @@ fn bench_orb_describe_u8(c: &mut Criterion) {
 
         let rows_cols: Vec<(f32, f32)> = keypoints.iter().map(|&[x, y]| (y, x)).collect();
         let scales = vec![1.0; n_kp];
-        let angles = out.orientations.clone();
         group.bench_with_input(BenchmarkId::new("extract_f32", n_kp), &n_kp, |b, _| {
             b.iter(|| std::hint::black_box(orb.extract(&frame_f32, &rows_cols, &scales, &angles)));
         });
