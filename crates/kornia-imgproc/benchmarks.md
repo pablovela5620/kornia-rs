@@ -884,11 +884,13 @@ at all.
 
 ## Cell FAST (`fast_detect_cells_u8`, CPU) — 2026-12-14
 
-`cargo bench -p kornia-imgproc --bench bench_features -- FastCells`. EuRoC MH_01 752x480, 50 px cells, thresholds 40/20/10/5, 1 corner per cell, one thread, `taskset -c 0,1`, minimum of 3 criterion medians, rustc 1.96.0. `allocating` is `fast_detect_cells_u8` in a 1-thread rayon pool. It runs one FAST pass over the full image width per cell row and threshold, and stops a cell row once each of its cells has its corners.
+`RAYON_NUM_THREADS=1 taskset -c 0,1 cargo bench -p kornia-imgproc --bench bench_features -- 'FastCells/allocating$'`. EuRoC MH_01 752x480, 50 px cells, thresholds 40/20/10/5, 1 corner per cell, one thread, minimum of 3 criterion medians, rustc 1.96.0. `allocating` is `fast_detect_cells_u8` in a 1-thread rayon pool. It runs one FAST pass over the full image width per cell row and threshold, and stops a cell row once each of its cells has its corners. "Before" is the same arm on `main` 1c5d13b5, which ran one full-width pass per cell and threshold; "after" is the code of commit 397548cd. Each machine built both binaries and ran them in one session, `main` then the new code in each round.
 
-| CPU | `allocating` |
-| --- | ---: |
-| NVIDIA GB10, Cortex-A725 (aarch64) | 2.57 ms |
-| AMD Ryzen 7 1700 (x86_64) | 2.67 ms |
+| CPU | before | after | change |
+| --- | ---: | ---: | ---: |
+| NVIDIA GB10, Cortex-A725 (aarch64) | 12.46 ms | 2.55 ms | -79.5 % |
+| AMD Ryzen 9 9950X3D (x86_64) | 3.43 ms | 1.01 ms | -70.6 % |
 
-Before, `fast_detect_cells_u8` ran one full-width pass per cell and threshold: 12.5 ms on GB10 and 12.1 ms on the Ryzen 7 1700. At the default rayon thread count (no `taskset`, nice 19, minimum of 3 criterion medians), `fast_detect_cells_u8` takes 526 µs against 821 µs on `main` on GB10 (20 threads), and 207 µs against 395 µs on an AMD Ryzen 9 9950X3D (32 threads, a shared machine: medians spread by up to 2.8x). It now splits the frame into its 10 cell rows in place of 160 cells, so it keeps at most 10 threads busy on this frame.
+The Ryzen 9 9950X3D is a shared machine (1-minute load average 13 to 40 during the runs), so its `main` medians spread by 24 %; the GB10 medians spread by 0.2 %. At the default rayon thread count (no `taskset`, nice 19, minimum of 3 criterion medians), `fast_detect_cells_u8` takes 587 µs against 801 µs before on GB10 (20 threads), and 263 µs against 530 µs on the Ryzen 9 9950X3D (32 threads; medians spread by up to 3.5x). It now splits the frame into its 10 cell rows in place of 160 cells, so it keeps at most 10 threads busy on this frame.
+
+This section has no OpenCV `cv::FAST` reference arm yet. That arm runs one thread with no per-row buffers, so it lands with a kornia arm that does the same: one on `fast_detect_cells_u8_into`, the caller-buffer form of this detector.
