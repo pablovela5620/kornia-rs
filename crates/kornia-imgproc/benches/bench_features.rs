@@ -234,6 +234,27 @@ fn bench_orb_detect_extract_u8(c: &mut Criterion) {
     group.finish();
 }
 
+/// Cell FAST on a 752x480 EuRoC frame on one thread: the strongest corner per
+/// 50 px cell, trying thresholds 40, 20, 10 and 5 in turn.
+fn bench_fast_cells(c: &mut Criterion) {
+    let frame = load_mh01_gray_u8("mh01_frame1.png");
+    let mut group = c.benchmark_group("FastCells");
+    let cfg = CellDetectConfig {
+        cell_size: 50,
+        threshold_cascade: vec![40.0, 20.0, 10.0, 5.0],
+        target_per_cell: 1,
+        ..Default::default()
+    };
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    group.bench_function("allocating", |b| {
+        b.iter(|| pool.install(|| std::hint::black_box(fast_detect_cells_u8(&frame, &cfg, None))))
+    });
+    group.finish();
+}
+
 fn bench_descriptor_matching(c: &mut Criterion) {
     let frame0 = load_mh01_gray_f32("mh01_frame1.png");
     let frame1 = load_mh01_gray_f32("mh01_frame2.png");
@@ -409,7 +430,7 @@ criterion_group!(
     config = Criterion::default().warm_up_time(std::time::Duration::new(10, 0));
     targets = bench_harris_response, bench_dog_response, bench_fast_corner_detect,
               bench_orb_detect_extract, bench_orb_detect_extract_u8, bench_descriptor_matching,
-              bench_sift
+              bench_sift, bench_fast_cells
 );
 criterion_main!(benches);
 
