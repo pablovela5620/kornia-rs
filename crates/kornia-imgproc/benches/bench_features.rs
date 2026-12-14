@@ -234,6 +234,65 @@ fn bench_orb_detect_extract_u8(c: &mut Criterion) {
     group.finish();
 }
 
+/// `count` keypoints spread over a `width` x `height` frame, at least 32 px
+/// inside so that every arm keeps all of them. The reference runner
+/// `examples/bench_opencv_orb_describe.py` places the same points.
+fn spread_keypoints(width: usize, height: usize, count: usize) -> Vec<[f32; 2]> {
+    (0..count)
+        .map(|i| {
+            [
+                (32 + i * 37 % (width - 64)) as f32 + 0.3,
+                (32 + i * 53 % (height - 64)) as f32 + 0.6,
+            ]
+        })
+        .collect()
+}
+
+/// Describing given keypoints at full resolution: the u8 path with a reused
+/// scratch, the same with the blur hoisted out (one blur, many batches), and
+/// the f32 `extract` path, which takes the angles instead of computing them.
+fn bench_orb_describe_u8(c: &mut Criterion) {
+    let frame = load_mh01_gray_u8("mh01_frame1.png");
+    let frame_f32 = load_mh01_gray_f32("mh01_frame1.png");
+    let orb = OrbDetector {
+        n_scales: 1,
+        ..Default::default()
+    };
+    let mut group = c.benchmark_group("orb_describe_u8");
+
+    for &n_kp in &[500, 1000, 2000] {
+        let keypoints = spread_keypoints(frame.width(), frame.height(), n_kp);
+        let (mut scratch, mut out, mut mask) =
+            (OrbScratch::default(), OrbFeatures::default(), Vec::new());
+        group.bench_with_input(BenchmarkId::new("describe_u8_into", n_kp), &n_kp, |b, _| {
+            b.iter(|| {
+                orb.describe_u8_into(&frame, &keypoints, &mut scratch, &mut out, &mut mask)
+                    .unwrap();
+                std::hint::black_box(out.descriptors.len())
+            });
+        });
+
+        let mut prepared_scratch = OrbScratch::default();
+        let prepared = orb
+            .prepare_describe_u8(&frame, &mut prepared_scratch)
+            .unwrap();
+        group.bench_with_input(BenchmarkId::new("prepared", n_kp), &n_kp, |b, _| {
+            b.iter(|| {
+                prepared.describe_into(&keypoints, &mut out, &mut mask);
+                std::hint::black_box(out.descriptors.len())
+            });
+        });
+
+        let rows_cols: Vec<(f32, f32)> = keypoints.iter().map(|&[x, y]| (y, x)).collect();
+        let scales = vec![1.0; n_kp];
+        let angles = out.orientations.clone();
+        group.bench_with_input(BenchmarkId::new("extract_f32", n_kp), &n_kp, |b, _| {
+            b.iter(|| std::hint::black_box(orb.extract(&frame_f32, &rows_cols, &scales, &angles)));
+        });
+    }
+    group.finish();
+}
+
 fn bench_descriptor_matching(c: &mut Criterion) {
     let frame0 = load_mh01_gray_f32("mh01_frame1.png");
     let frame1 = load_mh01_gray_f32("mh01_frame2.png");
@@ -409,7 +468,8 @@ criterion_group!(
     config = Criterion::default().warm_up_time(std::time::Duration::new(10, 0));
     targets = bench_harris_response, bench_dog_response, bench_fast_corner_detect,
               bench_orb_detect_extract, bench_orb_detect_extract_u8, bench_descriptor_matching,
-              bench_sift
+              bench_sift,
+              bench_orb_describe_u8
 );
 criterion_main!(benches);
 
