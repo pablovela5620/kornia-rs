@@ -888,5 +888,5 @@ at all.
 
 | CPU | `allocating` | `into` | `into_half_occupied` |
 | --- | ---: | ---: | ---: |
-| NVIDIA GB10, Cortex-A725 (aarch64) | 12.4 ms | 2.48 ms | 1.80 ms |
-| Intel Core i5-8400 (x86_64) | 8.14 ms | 1.85 ms | 1.31 ms |
+| NVIDIA GB10, Cortex-A725 (aarch64) | 12.5 ms | 2.43 ms | 1.75 ms |
+| Intel Core i5-8400 (x86_64) | 8.06 ms | 1.86 ms | 1.32 ms |
