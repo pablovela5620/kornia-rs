@@ -11,6 +11,8 @@ mod r#match;
 pub use r#match::*;
 
 mod cells;
+#[cfg(test)]
+mod cells_tests;
 mod corner_subpix;
 mod good_features;
 pub use cells::{
