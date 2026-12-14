@@ -70,19 +70,18 @@ fn reference_cells(
 
 /// The reference keeps the stable top-k sort of the per-cell detector that
 /// `fast_detect_cells_u8` replaced, so this pins its output to that one.
-#[test]
-fn allocating_detector_matches_the_per_cell_reference() -> TestResult {
+fn assert_matches_the_per_cell_reference(cell_size: usize) -> TestResult {
     let narrow = frame("mh01_frame1.png");
     // On the widened frame the in-block filter of the row kernel runs, and
     // its 16 px blocks cross cell edges.
     let wide = widened(&narrow)?;
     for image in [&narrow, &wide] {
-        let cells = image.width().div_ceil(48) * image.height().div_ceil(48);
+        let cells = image.width().div_ceil(cell_size) * image.height().div_ceil(cell_size);
         let mask: Vec<bool> = (0..cells).map(|i| (i / 3) % 2 == 0).collect();
         for (border, target) in [(3, 1), (3, 2), (8, 4), (3, usize::MAX)] {
             let cfg = CellDetectConfig {
                 border,
-                ..config(48, &[40.0, 20.0, 10.0, 5.0], target)
+                ..config(cell_size, &[40.0, 20.0, 10.0, 5.0], target)
             };
             for occupancy in [None, Some(&mask[..])] {
                 let expected = reference_cells(image, &cfg, occupancy);
@@ -97,6 +96,24 @@ fn allocating_detector_matches_the_per_cell_reference() -> TestResult {
         }
     }
     Ok(())
+}
+
+#[test]
+fn allocating_detector_matches_the_per_cell_reference() -> TestResult {
+    assert_matches_the_per_cell_reference(48)
+}
+
+/// 480 = 9 * 50 + 30, so the last cell row is 30 px tall; the last cell
+/// column of the 752 px frame, 750..752, lies inside the 3 px margin.
+#[test]
+fn allocating_detector_matches_the_reference_on_partial_last_cells() -> TestResult {
+    assert_matches_the_per_cell_reference(50)
+}
+
+/// 480 = 9 * 53 + 3, so the last cell row lies inside the border margin.
+#[test]
+fn allocating_detector_matches_the_reference_with_a_last_cell_row_in_the_border() -> TestResult {
+    assert_matches_the_per_cell_reference(53)
 }
 
 #[test]
