@@ -380,8 +380,10 @@ pub struct CellDetectScratch {
 /// at the row end are not filtered. Unlike it, it runs one row-range
 /// FAST pass per threshold for a whole cell row, so each threshold costs the
 /// full image width, whatever the ROI and the number of open cells; it stops
-/// once every cell of the row has its corners, and allocates nothing once
-/// `scratch` and `out` have grown. It runs on the calling thread.
+/// once every cell of the row has its corners. Once `scratch` and `out` have
+/// grown it allocates nothing, except on aarch64 with `KORNIA_FAST_NEON` set:
+/// the row kernel reads that variable into a `String` on each pass. It runs
+/// on the calling thread.
 ///
 /// `occupancy` (if `Some`) has one entry per cell in row-major order; `true`
 /// skips the cell. The keypoints of one cell are contiguous and ordered as in
