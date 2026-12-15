@@ -244,8 +244,7 @@ pub fn fast_detect_cells_u8(
             let mut scratch = CellDetectScratch::default();
             let mut row = Vec::new();
             let grid = CellGridOptions::new(rect);
-            fast_detect_cells_u8_into(image, cfg, grid, row_mask, &mut scratch, &mut row)
-                .unwrap_or_else(|err| unreachable!("arguments checked above: {err}"));
+            detect_cells(image, cfg, grid, row_mask, &mut scratch, &mut row);
             // Cells finish out of order; the stable sort keeps each cell's order.
             row.sort_by_key(|k| k.cell_id);
             row.into_iter().map(move |k| CellKeypoint {
@@ -399,18 +398,40 @@ pub fn fast_detect_cells_u8_into(
             cell_size: cfg.cell_size,
         });
     }
-    let w = image.width();
-    let h = image.height();
-    let roi = grid.roi;
-    let x_end = roi.x.saturating_add(roi.w).min(w).max(roi.x);
-    let y_end = roi.y.saturating_add(roi.h).min(h).max(roi.y);
-    let (nx, ny) = grid_dims(x_end - roi.x, y_end - roi.y, cfg.cell_size);
+    let [x_end, y_end] = clipped_ends(image, grid.roi);
+    let (nx, ny) = grid_dims(x_end - grid.roi.x, y_end - grid.roi.y, cfg.cell_size);
     if let Some(occ) = occupancy.filter(|occ| occ.len() != nx * ny) {
         return Err(CellDetectError::OccupancyLength {
             expected: nx * ny,
             got: occ.len(),
         });
     }
+    detect_cells(image, cfg, grid, occupancy, scratch, out);
+    Ok(())
+}
+
+/// Right and bottom edges (exclusive) of `roi` clipped to the image.
+fn clipped_ends(image: &Image<u8, 1>, roi: Rect) -> [usize; 2] {
+    let x_end = roi.x.saturating_add(roi.w).min(image.width()).max(roi.x);
+    let y_end = roi.y.saturating_add(roi.h).min(image.height()).max(roi.y);
+    [x_end, y_end]
+}
+
+/// The cell loop of [`fast_detect_cells_u8_into`], appending to `out`. Its
+/// callers check the arguments first, so it has no error to return.
+fn detect_cells(
+    image: &Image<u8, 1>,
+    cfg: &CellDetectConfig,
+    grid: CellGridOptions,
+    occupancy: Option<&[bool]>,
+    scratch: &mut CellDetectScratch,
+    out: &mut Vec<CellKeypoint>,
+) {
+    let w = image.width();
+    let h = image.height();
+    let roi = grid.roi;
+    let [x_end, y_end] = clipped_ends(image, roi);
+    let (nx, ny) = grid_dims(x_end - roi.x, y_end - roi.y, cfg.cell_size);
 
     let columns = |cx: usize| {
         let x = roi.x + cx * cfg.cell_size;
@@ -473,7 +494,6 @@ pub fn fast_detect_cells_u8_into(
             }
         }
     }
-    Ok(())
 }
 
 /// Run [`fast_detect_cells_u8`] across a caller-supplied pyramid and rescale
