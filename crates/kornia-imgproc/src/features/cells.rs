@@ -1,8 +1,8 @@
 //! Layered FAST detector API: rectangle → grid of cells → multi-level pyramid.
 //!
-//! The three entry points here (`fast_detect_rect_u8`, `fast_detect_cells_u8`,
-//! `fast_detect_pyramid_u8`) let a caller pick the layer that matches their
-//! existing scaffolding:
+//! The four entry points here (`fast_detect_rect_u8`, `fast_detect_cells_u8`,
+//! `fast_detect_cells_u8_into`, `fast_detect_pyramid_u8`) let a caller pick
+//! the layer that matches their existing scaffolding:
 //!
 //! * **Rect** — zero-copy FAST over an arbitrary sub-rectangle. Basalt-style
 //!   consumers that already own a grid walker plug in here.
@@ -65,8 +65,9 @@ pub struct FastCorner {
 
 /// A FAST corner annotated with the cell it was detected in.
 ///
-/// Returned by [`fast_detect_cells_u8`]. The `cell_id` is a row-major index
-/// into the grid of cells the image was partitioned into; downstream code can
+/// Returned by [`fast_detect_cells_u8`] and [`fast_detect_cells_u8_into`]. The
+/// `cell_id` is a row-major index into the grid of cells over the image, or
+/// over the clipped ROI for [`fast_detect_cells_u8_into`]; downstream code can
 /// use it to build occupancy masks, do per-cell top-k selection, etc.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CellKeypoint {
@@ -337,15 +338,22 @@ pub struct CellDetectScratch {
 /// cell inside the `cfg.border` margin of the image.
 ///
 /// `occupancy` (if `Some`) has one entry per cell in row-major order; `true`
-/// skips the cell. The keypoints of one cell are contiguous and ordered as in
-/// [`fast_detect_cells_u8`]; cells come grouped by cell row, not in `cell_id`
-/// order.
+/// skips the cell. Its length is `nx * ny`, where
+/// `nx = clipped_w.div_ceil(cfg.cell_size)`,
+/// `ny = clipped_h.div_ceil(cfg.cell_size)`,
+/// `clipped_w = min(roi.x + roi.w, image.width()).saturating_sub(roi.x)` and
+/// `clipped_h = min(roi.y + roi.h, image.height()).saturating_sub(roi.y)`
+/// for `roi = grid.roi`. The keypoints of one cell are contiguous and ordered
+/// as in [`fast_detect_cells_u8`]; cells come grouped by cell row, not in
+/// `cell_id` order.
 ///
 /// On images 800 px or wider, the SIMD row kernel (AVX2 on x86_64, NEON on
 /// aarch64 unless `KORNIA_FAST_NEON=0`) drops a corner whose score is not
 /// above both neighbour scores in its 16 px block (a block edge counts as 0).
 /// The blocks start `max(cfg.border, 3)` px from the left image edge and can
 /// cross cell, ROI and inset edges; the scalar row-end columns are unfiltered.
+/// It keeps this filtered kernel, which [`fast_detect_cells_u8`] has always
+/// run, so that both functions return the same keypoints on a full-image grid.
 ///
 /// Cost: each threshold runs one FAST pass over the full image width per cell
 /// row, whatever the ROI and the number of open cells; a row stops once each
