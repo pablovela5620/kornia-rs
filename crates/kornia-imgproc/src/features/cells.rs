@@ -379,8 +379,9 @@ pub struct CellDetectScratch {
 /// neighbour scores in its 16 px block (a block edge counts as 0). The blocks
 /// start `max(cfg.border, 3)` px from the left image edge and can cross cell,
 /// ROI and inset edges; the scalar row-end columns are unfiltered.
-/// It keeps this filtered kernel, which [`fast_detect_cells_u8`] has always
-/// run, so that both functions return the same keypoints on a full-image grid.
+/// Without suppression, `fast_detect_cells_u8_into` keeps this filtered
+/// kernel, which [`fast_detect_cells_u8`] has always run, so that both
+/// functions return the same keypoints on a full-image grid.
 ///
 /// Cost: each threshold runs one FAST pass over the full image width per cell
 /// row, whatever the ROI and the number of open cells; a row stops once each
