@@ -293,25 +293,28 @@ fn isolated_peaks_count_only_inside_their_inset_cells() -> TestResult {
         pixels[y * size.width + x] = 255;
     }
     let image = Image::new(size, pixels)?;
-    let grid = CellGridOptions::new(rect(14, 14, 150, 100))
-        .with_cell_inset(3)
-        .with_suppress_non_maxima(true);
     let cfg = config(50, &[40.0, 20.0, 10.0, 5.0], 1);
     let mut scratch = CellDetectScratch::default();
     let mut out = Vec::new();
-    fast_detect_cells_u8_into(&image, &cfg, grid, None, &mut scratch, &mut out)?;
-    let mut found: Vec<(u32, [f32; 2])> = out.iter().map(|k| (k.cell_id, k.xy)).collect();
-    found.sort_by_key(|f| f.0);
-    assert_eq!(
-        found,
-        [
-            (0, [30.0, 30.0]),
-            (1, [80.0, 30.0]),
-            (3, [30.0, 80.0]),
-            (4, [80.0, 80.0]),
-            (5, [117.0, 80.0])
-        ]
-    );
+    for suppress in [false, true] {
+        let grid = CellGridOptions::new(rect(14, 14, 150, 100))
+            .with_cell_inset(3)
+            .with_suppress_non_maxima(suppress);
+        fast_detect_cells_u8_into(&image, &cfg, grid, None, &mut scratch, &mut out)?;
+        let mut found: Vec<(u32, [f32; 2])> = out.iter().map(|k| (k.cell_id, k.xy)).collect();
+        found.sort_by_key(|f| f.0);
+        assert_eq!(
+            found,
+            [
+                (0, [30.0, 30.0]),
+                (1, [80.0, 30.0]),
+                (3, [30.0, 80.0]),
+                (4, [80.0, 80.0]),
+                (5, [117.0, 80.0])
+            ],
+            "suppress {suppress}"
+        );
+    }
     Ok(())
 }
 
